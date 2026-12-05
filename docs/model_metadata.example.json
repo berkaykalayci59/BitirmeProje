@@ -1,0 +1,67 @@
+{
+  "metadata_version": "1.0.0",
+  "generated_at": "2026-12-05T00:00:00Z",
+  "preprocessing_spec_version": "1.0.0",
+  "detector": {
+    "filename": "yolox_nano_5cls_int8.tflite",
+    "license": "Apache-2.0",
+    "input_shape": [1, 416, 416, 3],
+    "input_dtype": "uint8",
+    "classes": [
+      "cattle_muzzle",
+      "cattle_face",
+      "sheep_face",
+      "goat_face",
+      "ear_tag"
+    ],
+    "conf_threshold": 0.50,
+    "nms_iou_threshold": 0.45
+  },
+  "embedders": {
+    "cattle_muzzle": {
+      "filename": "mfn_cattle_muzzle_int8.tflite",
+      "input_shape": [1, 112, 112, 3],
+      "input_dtype": "float32",
+      "embedding_dim": 512,
+      "l2_normalized": true,
+      "version": "v0.1.0-smoke"
+    },
+    "cattle_face": {
+      "filename": "mfn_cattle_face_int8.tflite",
+      "input_shape": [1, 112, 112, 3],
+      "input_dtype": "float32",
+      "embedding_dim": 512,
+      "l2_normalized": true,
+      "version": "v0.1.0-smoke"
+    },
+    "sheep_face": {
+      "filename": "mfn_sheep_face_int8.tflite",
+      "input_shape": [1, 112, 112, 3],
+      "input_dtype": "float32",
+      "embedding_dim": 512,
+      "l2_normalized": true,
+      "version": "v0.1.0-smoke"
+    },
+    "goat_face": {
+      "filename": "mfn_goat_face_int8.tflite",
+      "input_shape": [1, 112, 112, 3],
+      "input_dtype": "float32",
+      "embedding_dim": 512,
+      "l2_normalized": true,
+      "version": "v0.1.0-smoke"
+    }
+  },
+  "matching": {
+    "cattle_hybrid_weights": {
+      "muzzle": 0.70,
+      "face": 0.30
+    },
+    "thresholds": {
+      "cattle_muzzle": 0.65,
+      "cattle_face": 0.65,
+      "cattle_hybrid": 0.65,
+      "sheep_face": 0.65,
+      "goat_face": 0.65
+    }
+  }
+}
