@@ -1,0 +1,81 @@
+{
+  "schema_version": "1.0.0",
+  "description": "Shared Python (Hat A) and Flutter/Dart (Hat B) preprocessing & inference contract.",
+  "detector": {
+    "architecture": "YOLOX-Nano",
+    "license": "Apache-2.0",
+    "input_width": 416,
+    "input_height": 416,
+    "layout": "NHWC",
+    "color_order": "RGB",
+    "resize_mode": "letterbox",
+    "pad_value": 114,
+    "normalize": "0_to_255_uint8_or_float32_div_255_match_onnx2tf",
+    "classes": [
+      "cattle_muzzle",
+      "cattle_face",
+      "sheep_face",
+      "goat_face",
+      "ear_tag"
+    ],
+    "conf_threshold": 0.50,
+    "nms_iou_threshold": 0.45
+  },
+  "roi_preprocessing": {
+    "clahe": {
+      "enabled": true,
+      "color_space": "LAB",
+      "channel": "L",
+      "clip_limit": 2.0,
+      "tile_grid_size": [8, 8]
+    },
+    "ear_tag_masking": {
+      "enabled": true,
+      "fill_strategy": "roi_mean_or_128"
+    }
+  },
+  "embedder": {
+    "architecture": "MobileFaceNet + CurricularFace",
+    "models": [
+      "mfn_cattle_muzzle",
+      "mfn_cattle_face",
+      "mfn_sheep_face",
+      "mfn_goat_face"
+    ],
+    "input_width": 112,
+    "input_height": 112,
+    "layout": "NHWC",
+    "color_order": "RGB",
+    "normalization": {
+      "formula": "(pixel - 127.5) / 128.0",
+      "range": [-1.0, 1.0]
+    },
+    "embedding_dim": 512,
+    "l2_normalize_output": true,
+    "augmentation_rules": {
+      "cattle_muzzle_horizontal_flip": false,
+      "cattle_face_horizontal_flip": false,
+      "sheep_face_horizontal_flip": true,
+      "goat_face_horizontal_flip": true
+    }
+  },
+  "quality_gate": {
+    "min_roi_confidence": 0.75,
+    "min_roi_width_px": 80,
+    "min_roi_height_px": 80,
+    "min_laplacian_variance": 60.0
+  },
+  "matching": {
+    "metric": "cosine_similarity",
+    "cattle_hybrid_weights": {
+      "muzzle": 0.70,
+      "face": 0.30
+    },
+    "golden_reference_min_cosine": 0.995,
+    "default_thresholds": {
+      "cattle": 0.65,
+      "sheep": 0.65,
+      "goat": 0.65
+    }
+  }
+}
