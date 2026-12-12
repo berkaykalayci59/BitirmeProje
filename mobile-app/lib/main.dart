@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import 'screens/backup_dialog.dart';
 import 'screens/herd_list_screen.dart';
 import 'screens/identify_screen.dart';
 import 'screens/kvkk_consent_screen.dart';
@@ -72,24 +73,38 @@ class MainShell extends StatefulWidget {
 
 class _MainShellState extends State<MainShell> {
   int _index = 0;
+  int _herdVersion = 0;
 
   @override
   Widget build(BuildContext context) {
     final titles = ['Biyometrik Tanıma', 'Sürü & Sağlık', 'Yeni Hayvan Kayıt'];
     final pages = [
       IdentifyScreen(engine: widget.engine),
-      const HerdListScreen(),
+      HerdListScreen(key: ValueKey(_herdVersion)),
       RegisterAnimalScreen(
         engine: widget.engine,
-        onRegistered: () => setState(() => _index = 1),
+        onRegistered: () => setState(() {
+          _herdVersion++;
+          _index = 1;
+        }),
       ),
     ];
 
     return Scaffold(
       appBar: AppBar(
         title: Text(titles[_index]),
-        actions: const [
-          Padding(
+        actions: [
+          IconButton(
+            tooltip: 'Şifreli Yedekle / Geri Yükle',
+            onPressed: () async {
+              final changed = await showBackupRestoreDialog(context);
+              if (changed && mounted) {
+                setState(() => _herdVersion++);
+              }
+            },
+            icon: const Icon(Icons.backup_outlined),
+          ),
+          const Padding(
             padding: EdgeInsets.only(right: 12),
             child: Chip(
               avatar: Icon(Icons.offline_bolt, size: 16),

@@ -8,6 +8,7 @@ import '../models/domain_models.dart';
 import '../services/database_service.dart';
 import '../services/inference_service.dart';
 import '../services/ocr_service.dart';
+import 'camera_capture_screen.dart';
 
 /// 2 Adımlı Hayvan Kayıt (Enrollment) Ekranı:
 /// 1) Kimlik Belgesi OCR / Manuel TÜRKVET küpe bilgisi
@@ -82,15 +83,29 @@ class _RegisterAnimalScreenState extends State<RegisterAnimalScreen> {
   Future<void> _captureAngle(AngleLabel angle, ImageSource source) async {
     setState(() => _busy = true);
     try {
-      final picked = await _picker.pickImage(
-        source: source,
-        maxWidth: 1280,
-        imageQuality: 90,
-      );
-      if (picked == null) return;
+      final File? file;
+      if (source == ImageSource.camera) {
+        file = await Navigator.of(context).push<File?>(
+          MaterialPageRoute(
+            builder: (_) => CameraCaptureScreen(
+              species: _species,
+              angleLabel: angle,
+            ),
+          ),
+        );
+      } else {
+        final picked = await _picker.pickImage(
+          source: source,
+          maxWidth: 1280,
+          imageQuality: 90,
+        );
+        file = picked == null ? null : File(picked.path);
+      }
+
+      if (file == null) return;
 
       final res = await widget.engine.extractFromFile(
-        imageFile: File(picked.path),
+        imageFile: file,
         species: _species,
       );
 

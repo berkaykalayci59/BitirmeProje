@@ -1,4 +1,6 @@
+import 'dart:convert';
 import 'dart:math';
+import 'dart:typed_data';
 
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:path/path.dart' as p;
@@ -253,5 +255,84 @@ class DatabaseService {
       limit: 50,
     );
     return rows.map(HealthLog.fromMap).toList();
+  }
+
+  // --- Şifreli Yedekleme İçin Dışa / İçe Aktarım ---
+  Future<Map<String, dynamic>> exportAllDataAsJson() async {
+    final db = await database;
+    final animals = await db.query('animals');
+    final templates = await db.query('biometric_templates');
+    final healthLogs = await db.query('health_logs');
+    final consents = await db.query('kvkk_consent');
+
+    final serializedTemplates = templates.map((row) {
+      final copy = Map<String, Object?>.from(row);
+      final blob = row['embedding'] as Uint8List;
+      copy['embedding'] = base64Encode(blob);
+      return copy;
+    }).toList();
+
+    return {
+      'schema_version': 1,
+      'exported_at': DateTime.now().toIso8601String(),
+      'animals': animals,
+      'biometric_templates': serializedTemplates,
+      'health_logs': healthLogs,
+      'kvkk_consent': consents,
+    };
+  }
+
+  Future<({int animals, int templates, int healthLogs})> importAllDataFromJson(
+    Map<String, dynamic> data, {
+    bool replaceExisting = false,
+  }) async {
+    final db = await database;
+    final animals = ((data['animals'] as List?) ?? const [])
+        .cast<Map<String, dynamic>>();
+    final templates = ((data['biometric_templates'] as List?) ?? const [])
+        .cast<Map<String, dynamic>>();
+    final healthLogs = ((data['health_logs'] as List?) ?? const [])
+        .cast<Map<String, dynamic>>();
+
+    await db.transaction((txn) async {
+      if (replaceExisting) {
+        await txn.delete('health_logs');
+        await txn.delete('biometric_templates');
+        await txn.delete('animals');
+      }
+
+      for (final row in animals) {
+        await txn.insert(
+          'animals',
+          Map<String, Object?>.from(row),
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+      }
+
+      for (final row in templates) {
+        final copy = Map<String, Object?>.from(row);
+        copy['embedding'] = base64Decode(row['embedding'] as String);
+        await txn.insert(
+          'biometric_templates',
+          copy,
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+      }
+
+      for (final row in healthLogs) {
+        await txn.insert(
+          'health_logs',
+          Map<String, Object?>.from(row),
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+      }
+    });
+
+    await refreshBiometricCache();
+    return (
+      animals: animals.length,
+      templates: templates.length,
+      healthLogs: healthLogs.length,
+    );
   }
 }

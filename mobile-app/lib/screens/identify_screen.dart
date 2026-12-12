@@ -8,6 +8,7 @@ import '../services/biometric_matcher.dart';
 import '../services/database_service.dart';
 import '../services/inference_service.dart';
 import 'animal_detail_screen.dart';
+import 'camera_capture_screen.dart';
 
 /// Tür kilidi altında canlı kamera / galeri görselinden biyometrik tanıma & güvenli ret ekranı.
 class IdentifyScreen extends StatefulWidget {
@@ -37,17 +38,27 @@ class _IdentifyScreenState extends State<IdentifyScreen> {
     });
 
     try {
-      final picked = await _picker.pickImage(
-        source: source,
-        maxWidth: 1280,
-        imageQuality: 90,
-      );
-      if (picked == null) {
+      final File? file;
+      if (source == ImageSource.camera) {
+        file = await Navigator.of(context).push<File?>(
+          MaterialPageRoute(
+            builder: (_) => CameraCaptureScreen(species: _selectedSpecies),
+          ),
+        );
+      } else {
+        final picked = await _picker.pickImage(
+          source: source,
+          maxWidth: 1280,
+          imageQuality: 90,
+        );
+        file = picked == null ? null : File(picked.path);
+      }
+
+      if (file == null) {
         if (mounted) setState(() => _busy = false);
         return;
       }
 
-      final file = File(picked.path);
       final extracted = await widget.engine.extractFromFile(
         imageFile: file,
         species: _selectedSpecies,

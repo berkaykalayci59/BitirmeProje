@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
@@ -8,27 +9,12 @@ import 'package:image/image.dart' as img;
 import 'package:tflite_flutter/tflite_flutter.dart';
 
 import '../models/domain_models.dart';
+import 'image_preprocessing.dart';
+import 'yolox_decoder.dart';
 
-/// Görsel kalite kapısı sonucu (kayıt ve sorgu öncesi netlik/boyut kontrolü).
-class QualityCheckResult {
-  const QualityCheckResult({
-    required this.passed,
-    required this.width,
-    required this.height,
-    required this.laplacianVariance,
-    required this.meanBrightness,
-    this.reason,
-  });
+export 'image_preprocessing.dart' show QualityCheckResult;
 
-  final bool passed;
-  final int width;
-  final int height;
-  final double laplacianVariance;
-  final double meanBrightness;
-  final String? reason;
-}
-
-/// Model çıkarım sonucu (şimdilik mock veya gerçek TFLite modeli).
+/// Model çıkarım sonucu (mock veya gerçek 2 aşamalı TFLite hattı).
 class ExtractedBiometrics {
   const ExtractedBiometrics({
     required this.primaryEmbedding,
@@ -37,6 +23,7 @@ class ExtractedBiometrics {
     required this.inferenceMs,
     required this.modelVersion,
     required this.quality,
+    this.detectedBoxes = const [],
   });
 
   final Float32List primaryEmbedding;
@@ -45,20 +32,31 @@ class ExtractedBiometrics {
   final int inferenceMs;
   final String modelVersion;
   final QualityCheckResult quality;
+  final List<DetectionBox> detectedBoxes;
 }
 
-/// Ortak sözleşmeden yüklenen ön işleme parametreleri.
+/// Ortak sözleşmeden (`assets/specs/preprocessing_spec.json`) yüklenen parametreler.
 class PreprocessingSpec {
   const PreprocessingSpec({
     required this.detectorSize,
+    required this.detectorPadValue,
+    required this.confThreshold,
+    required this.nmsIouThreshold,
     required this.embedderSize,
+    required this.claheEnabled,
+    required this.claheClipLimit,
     required this.minWidthPx,
     required this.minHeightPx,
     required this.minLaplacianVar,
   });
 
   final int detectorSize;
+  final int detectorPadValue;
+  final double confThreshold;
+  final double nmsIouThreshold;
   final int embedderSize;
+  final bool claheEnabled;
+  final double claheClipLimit;
   final int minWidthPx;
   final int minHeightPx;
   final double minLaplacianVar;
@@ -70,11 +68,18 @@ class PreprocessingSpec {
       );
       final map = jsonDecode(raw) as Map<String, dynamic>;
       final det = map['detector'] as Map<String, dynamic>;
+      final roiPrep = map['roi_preprocessing'] as Map<String, dynamic>;
+      final clahe = roiPrep['clahe'] as Map<String, dynamic>;
       final emb = map['embedder'] as Map<String, dynamic>;
       final qg = map['quality_gate'] as Map<String, dynamic>;
       return PreprocessingSpec(
         detectorSize: det['input_width'] as int,
+        detectorPadValue: (det['pad_value'] as int?) ?? 114,
+        confThreshold: (det['conf_threshold'] as num).toDouble(),
+        nmsIouThreshold: (det['nms_iou_threshold'] as num).toDouble(),
         embedderSize: emb['input_width'] as int,
+        claheEnabled: (clahe['enabled'] as bool?) ?? true,
+        claheClipLimit: (clahe['clip_limit'] as num).toDouble(),
         minWidthPx: qg['min_roi_width_px'] as int,
         minHeightPx: qg['min_roi_height_px'] as int,
         minLaplacianVar: (qg['min_laplacian_variance'] as num).toDouble(),
@@ -82,119 +87,17 @@ class PreprocessingSpec {
     } catch (_) {
       return const PreprocessingSpec(
         detectorSize: 416,
+        detectorPadValue: 114,
+        confThreshold: 0.50,
+        nmsIouThreshold: 0.45,
         embedderSize: 112,
+        claheEnabled: true,
+        claheClipLimit: 2.0,
         minWidthPx: 80,
         minHeightPx: 80,
         minLaplacianVar: 60.0,
       );
     }
-  }
-}
-
-/// Görsel kalite kapısı ve `112×112` RGB normalizasyon yardımcıları.
-class ImagePreprocessor {
-  static QualityCheckResult checkQuality(
-    img.Image image, {
-    int minWidth = 80,
-    int minHeight = 80,
-    double minLaplacian = 25.0,
-  }) {
-    if (image.width < minWidth || image.height < minHeight) {
-      return QualityCheckResult(
-        passed: false,
-        width: image.width,
-        height: image.height,
-        laplacianVariance: 0,
-        meanBrightness: 0,
-        reason: 'Görüntü çözünürlüğü çok düşük (${image.width}x${image.height}).',
-      );
-    }
-
-    final sample = img.copyResize(image, width: 112, height: 112);
-    var brightnessSum = 0.0;
-    final gray = List<double>.filled(112 * 112, 0);
-
-    for (var y = 0; y < 112; y++) {
-      for (var x = 0; x < 112; x++) {
-        final px = sample.getPixel(x, y);
-        final lum = 0.299 * px.r + 0.587 * px.g + 0.114 * px.b;
-        gray[y * 112 + x] = lum;
-        brightnessSum += lum;
-      }
-    }
-
-    final meanBrightness = brightnessSum / (112 * 112);
-
-    // 3x3 Laplacian yanıt varyansı (bulanıklık tespiti)
-    var lapSum = 0.0;
-    var lapSqSum = 0.0;
-    var count = 0;
-    for (var y = 1; y < 111; y++) {
-      for (var x = 1; x < 111; x++) {
-        final center = gray[y * 112 + x];
-        final lap =
-            gray[(y - 1) * 112 + x] +
-            gray[(y + 1) * 112 + x] +
-            gray[y * 112 + (x - 1)] +
-            gray[y * 112 + (x + 1)] -
-            4.0 * center;
-        lapSum += lap;
-        lapSqSum += lap * lap;
-        count++;
-      }
-    }
-    final lapMean = lapSum / count;
-    final lapVar = (lapSqSum / count) - (lapMean * lapMean);
-
-    if (meanBrightness < 30) {
-      return QualityCheckResult(
-        passed: false,
-        width: image.width,
-        height: image.height,
-        laplacianVariance: lapVar,
-        meanBrightness: meanBrightness,
-        reason: 'Görüntü çok karanlık; lütfen el fenerini açın.',
-      );
-    }
-    if (lapVar < minLaplacian) {
-      return QualityCheckResult(
-        passed: false,
-        width: image.width,
-        height: image.height,
-        laplacianVariance: lapVar,
-        meanBrightness: meanBrightness,
-        reason: 'Görüntü bulanık; kamerayı sabit tutup tekrar deneyin.',
-      );
-    }
-
-    return QualityCheckResult(
-      passed: true,
-      width: image.width,
-      height: image.height,
-      laplacianVariance: lapVar,
-      meanBrightness: meanBrightness,
-    );
-  }
-
-  /// Ortak sözleşmeye uygun `(pixel - 127.5) / 128.0` NHWC `112×112×3` tensör üretimi.
-  static Float32List toNormalizedInput112(img.Image source) {
-    final resized = img.copyResize(
-      source,
-      width: 112,
-      height: 112,
-      interpolation: img.Interpolation.linear,
-    );
-    final tensor = Float32List(112 * 112 * 3);
-    var idx = 0;
-    for (var y = 0; y < 112; y++) {
-      for (var x = 0; x < 112; x++) {
-        final px = resized.getPixel(x, y);
-        tensor[idx++] = (px.r - 127.5) / 128.0;
-        tensor[idx++] = (px.g - 127.5) / 128.0;
-        tensor[idx++] = (px.b - 127.5) / 128.0;
-      }
-    }
-    return tensor;
   }
 }
 
@@ -208,8 +111,99 @@ abstract class BiometricInferenceEngine {
   });
 }
 
-/// Faz 0–3 arası UI & SQLite testleri için deterministik piksel tabanlı vektör üreticisi.
-/// Aynı fotoğraf (veya benzer renk dağılımlı kare) yakın vektörler üretir.
+class _PreparedWholeFrame {
+  const _PreparedWholeFrame({
+    required this.decodedBytes,
+    required this.width,
+    required this.height,
+    required this.quality,
+    required this.letterboxScale,
+    required this.padLeft,
+    required this.padTop,
+    required this.detectorRgbBytes,
+    required this.fallbackEmbedderInput,
+  });
+
+  final Uint8List decodedBytes;
+  final int width;
+  final int height;
+  final QualityCheckResult quality;
+  final double letterboxScale;
+  final int padLeft;
+  final int padTop;
+  final Uint8List detectorRgbBytes;
+  final Float32List fallbackEmbedderInput;
+}
+
+/// Arka plan Isolate içinde görüntü okuma + kalite kapısı + letterbox + CLAHE çalıştırır.
+Future<_PreparedWholeFrame> _prepareWholeFrameInIsolate(
+  Uint8List encodedBytes,
+  bool applyClahe,
+  double minLaplacian,
+) {
+  return Isolate.run(() {
+    final decoded = img.decodeImage(encodedBytes);
+    if (decoded == null) {
+      throw StateError('Görüntü çözümlenemedi.');
+    }
+    final rgb = decoded.numChannels == 3
+        ? decoded
+        : decoded.convert(numChannels: 3);
+    final quality = ImagePreprocessor.checkQuality(
+      rgb,
+      minLaplacian: minLaplacian,
+    );
+    final lb = ImagePreprocessor.letterboxRgb(rgb);
+    final detBytes = ImagePreprocessor.toDetectorUint8Input(lb.image);
+    final fallbackInput = ImagePreprocessor.preprocessRoiForEmbedder(
+      rgb,
+      applyClahe: applyClahe,
+    );
+
+    return _PreparedWholeFrame(
+      decodedBytes: rgb.getBytes(order: img.ChannelOrder.rgb),
+      width: rgb.width,
+      height: rgb.height,
+      quality: quality,
+      letterboxScale: lb.scale,
+      padLeft: lb.padLeft,
+      padTop: lb.padTop,
+      detectorRgbBytes: detBytes,
+      fallbackEmbedderInput: fallbackInput,
+    );
+  });
+}
+
+Future<Float32List> _cropAndPreprocessRoiInIsolate({
+  required Uint8List rgbBytes,
+  required int width,
+  required int height,
+  required DetectionBox roi,
+  required List<List<double>> relativeEarTags,
+  required bool applyClahe,
+}) {
+  return Isolate.run(() {
+    final full = img.Image.fromBytes(
+      width: width,
+      height: height,
+      bytes: rgbBytes.buffer,
+      numChannels: 3,
+      order: img.ChannelOrder.rgb,
+    );
+    final x = roi.x1.floor().clamp(0, width - 1);
+    final y = roi.y1.floor().clamp(0, height - 1);
+    final cropW = roi.width.ceil().clamp(1, width - x);
+    final cropH = roi.height.ceil().clamp(1, height - y);
+    final cropped = img.copyCrop(full, x: x, y: y, width: cropW, height: cropH);
+    return ImagePreprocessor.preprocessRoiForEmbedder(
+      cropped,
+      earTagBoxesXyxy: relativeEarTags,
+      applyClahe: applyClahe,
+    );
+  });
+}
+
+/// Faz 0–3 arası UI & SQLite testleri için `Isolate` + gerçek ön işleme kullanan mock motor.
 class MockInferenceEngine implements BiometricInferenceEngine {
   @override
   bool get isMock => true;
@@ -221,15 +215,9 @@ class MockInferenceEngine implements BiometricInferenceEngine {
   }) async {
     final sw = Stopwatch()..start();
     final bytes = await imageFile.readAsBytes();
-    final decoded = img.decodeImage(bytes);
-    if (decoded == null) {
-      throw StateError('Görüntü çözümlenemedi: ${imageFile.path}');
-    }
+    final prep = await _prepareWholeFrameInIsolate(bytes, true, 15.0);
+    final input = prep.fallbackEmbedderInput;
 
-    final quality = ImagePreprocessor.checkQuality(decoded, minLaplacian: 15.0);
-    final input = ImagePreprocessor.toNormalizedInput112(decoded);
-
-    // 112x112x3 girişten deterministik 512-d özet vektör (test/geliştirme amaçlı)
     final raw = Float32List(512);
     final stride = math.max(1, input.length ~/ 512);
     for (var i = 0; i < 512; i++) {
@@ -253,23 +241,37 @@ class MockInferenceEngine implements BiometricInferenceEngine {
       primaryEmbedding: normalized,
       primaryModality: modality,
       inferenceMs: sw.elapsedMilliseconds,
-      modelVersion: 'mock-v0.1.0',
-      quality: quality,
+      modelVersion: 'mock-v0.2.0',
+      quality: prep.quality,
     );
   }
 }
 
-/// Hat A `.tflite` ağırlıkları `assets/models/` içine eklendiğinde kullanılacak gerçek motor.
+/// Hat A `.tflite` ağırlıkları `assets/models/` içine eklendiğinde kullanılan
+/// 2 aşamalı (YOLOX-Nano -> ROI kırpma + küpe maskeleme + CLAHE -> MobileFaceNet) motor.
 class TfliteInferenceEngine implements BiometricInferenceEngine {
-  TfliteInferenceEngine._(this._embedders);
+  TfliteInferenceEngine._(this.detector, this._embedders, this.spec);
 
+  final Interpreter? detector;
   final Map<BiometricModality, Interpreter> _embedders;
+  final PreprocessingSpec spec;
 
   @override
   bool get isMock => false;
 
-  /// `assets/models/` altında model dosyaları yoksa null döner ve Mock'a düşülür.
+  /// `assets/models/` altında en az 1 embedder yoksa null döner ve Mock'a düşülür.
   static Future<TfliteInferenceEngine?> tryLoadFromAssets() async {
+    final spec = await PreprocessingSpec.loadFromAssets();
+
+    Interpreter? detector;
+    try {
+      detector = await Interpreter.fromAsset(
+        'assets/models/yolox_nano_5cls_int8.tflite',
+      );
+    } catch (_) {
+      detector = null;
+    }
+
     final paths = <BiometricModality, String>{
       BiometricModality.cattleMuzzle: 'assets/models/mfn_cattle_muzzle_int8.tflite',
       BiometricModality.cattleFace: 'assets/models/mfn_cattle_face_int8.tflite',
@@ -285,8 +287,11 @@ class TfliteInferenceEngine implements BiometricInferenceEngine {
         // Henüz model eklenmemişse atla
       }
     }
-    if (loaded.isEmpty) return null;
-    return TfliteInferenceEngine._(loaded);
+    if (loaded.isEmpty) {
+      detector?.close();
+      return null;
+    }
+    return TfliteInferenceEngine._(detector, loaded, spec);
   }
 
   @override
@@ -296,44 +301,186 @@ class TfliteInferenceEngine implements BiometricInferenceEngine {
   }) async {
     final sw = Stopwatch()..start();
     final bytes = await imageFile.readAsBytes();
-    final decoded = img.decodeImage(bytes);
-    if (decoded == null) {
-      throw StateError('Görüntü çözümlenemedi: ${imageFile.path}');
-    }
-    final quality = ImagePreprocessor.checkQuality(decoded);
-    final modality = switch (species) {
+    final prep = await _prepareWholeFrameInIsolate(
+      bytes,
+      spec.claheEnabled,
+      spec.minLaplacianVar,
+    );
+
+    final detections = detector != null
+        ? _runDetector(prep)
+        : const <DetectionBox>[];
+
+    final defaultModality = switch (species) {
       AnimalSpecies.cattle => BiometricModality.cattleMuzzle,
       AnimalSpecies.sheep => BiometricModality.sheepFace,
       AnimalSpecies.goat => BiometricModality.goatFace,
     };
 
+    if (species == AnimalSpecies.cattle && detections.isNotEmpty) {
+      final muzzleBox = _bestBoxFor(detections, DetectorClass.cattleMuzzle);
+      final faceBox = _bestBoxFor(detections, DetectorClass.cattleFace);
+
+      Float32List? muzzleVec;
+      if (muzzleBox != null && _embedders.containsKey(BiometricModality.cattleMuzzle)) {
+        muzzleVec = await _runEmbedderOnRoi(
+          prep: prep,
+          roi: muzzleBox,
+          allDetections: detections,
+          modality: BiometricModality.cattleMuzzle,
+        );
+      }
+
+      Float32List? faceVec;
+      if (faceBox != null && _embedders.containsKey(BiometricModality.cattleFace)) {
+        faceVec = await _runEmbedderOnRoi(
+          prep: prep,
+          roi: faceBox,
+          allDetections: detections,
+          modality: BiometricModality.cattleFace,
+        );
+      }
+
+      if (muzzleVec != null || faceVec != null) {
+        sw.stop();
+        return ExtractedBiometrics(
+          primaryEmbedding: muzzleVec ?? faceVec!,
+          primaryModality: muzzleVec != null
+              ? BiometricModality.cattleMuzzle
+              : BiometricModality.cattleFace,
+          secondaryCattleFaceEmbedding: muzzleVec != null ? faceVec : null,
+          inferenceMs: sw.elapsedMilliseconds,
+          modelVersion: 'tflite-int8',
+          quality: prep.quality,
+          detectedBoxes: detections,
+        );
+      }
+    }
+
+    final targetClass = switch (species) {
+      AnimalSpecies.cattle => DetectorClass.cattleMuzzle,
+      AnimalSpecies.sheep => DetectorClass.sheepFace,
+      AnimalSpecies.goat => DetectorClass.goatFace,
+    };
+    final matchedBox = _bestBoxFor(detections, targetClass);
+
+    final Float32List vec;
+    if (matchedBox != null) {
+      vec = await _runEmbedderOnRoi(
+        prep: prep,
+        roi: matchedBox,
+        allDetections: detections,
+        modality: defaultModality,
+      );
+    } else {
+      vec = _runEmbedderTensor(defaultModality, prep.fallbackEmbedderInput);
+    }
+    sw.stop();
+
+    return ExtractedBiometrics(
+      primaryEmbedding: vec,
+      primaryModality: defaultModality,
+      inferenceMs: sw.elapsedMilliseconds,
+      modelVersion: 'tflite-int8',
+      quality: prep.quality,
+      detectedBoxes: detections,
+    );
+  }
+
+  List<DetectionBox> _runDetector(_PreparedWholeFrame prep) {
+    final det = detector!;
+    final inTensor = det.getInputTensor(0);
+    final isFloat = inTensor.type == TensorType.float32;
+    final Object inputObj;
+    if (isFloat) {
+      final f = Float32List(prep.detectorRgbBytes.length);
+      for (var i = 0; i < f.length; i++) {
+        f[i] = prep.detectorRgbBytes[i].toDouble();
+      }
+      inputObj = f.reshape([1, spec.detectorSize, spec.detectorSize, 3]);
+    } else {
+      inputObj = prep.detectorRgbBytes.reshape([
+        1,
+        spec.detectorSize,
+        spec.detectorSize,
+        3,
+      ]);
+    }
+
+    final output = List.generate(
+      1,
+      (_) => List.generate(
+        YoloxDecoder.totalAnchors,
+        (_) => List.filled(5 + YoloxDecoder.numClasses, 0.0),
+      ),
+    );
+    det.run(inputObj, output);
+
+    final rawRows = output[0]
+        .map((r) => r.map((v) => (v as num).toDouble()).toList())
+        .toList();
+    return YoloxDecoder.decodeAndNms(
+      rawOutput: rawRows,
+      letterbox: LetterboxResult(
+        image: img.Image(width: 1, height: 1),
+        scale: prep.letterboxScale,
+        padLeft: prep.padLeft,
+        padTop: prep.padTop,
+        srcWidth: prep.width,
+        srcHeight: prep.height,
+      ),
+      confThreshold: spec.confThreshold,
+      nmsIouThreshold: spec.nmsIouThreshold,
+    );
+  }
+
+  Future<Float32List> _runEmbedderOnRoi({
+    required _PreparedWholeFrame prep,
+    required DetectionBox roi,
+    required List<DetectionBox> allDetections,
+    required BiometricModality modality,
+  }) async {
+    final relTags = YoloxDecoder.earTagsRelativeToRoi(roi, allDetections);
+    final tensor = await _cropAndPreprocessRoiInIsolate(
+      rgbBytes: prep.decodedBytes,
+      width: prep.width,
+      height: prep.height,
+      roi: roi,
+      relativeEarTags: relTags,
+      applyClahe: spec.claheEnabled,
+    );
+    return _runEmbedderTensor(modality, tensor);
+  }
+
+  Float32List _runEmbedderTensor(
+    BiometricModality modality,
+    Float32List inputFlat,
+  ) {
     final interpreter = _embedders[modality];
     if (interpreter == null) {
       throw StateError('${modality.dbValue} için .tflite modeli yüklenmedi.');
     }
-
-    final inputFlat = ImagePreprocessor.toNormalizedInput112(decoded);
     final input4d = inputFlat.reshape([1, 112, 112, 3]);
     final output = List.filled(512, 0.0).reshape([1, 512]);
     interpreter.run(input4d, output);
-    sw.stop();
 
     final rawList = (output[0] as List).cast<num>();
     final vec = Float32List(512);
     for (var i = 0; i < 512; i++) {
       vec[i] = rawList[i].toDouble();
     }
+    return l2Normalize(vec);
+  }
 
-    return ExtractedBiometrics(
-      primaryEmbedding: l2Normalize(vec),
-      primaryModality: modality,
-      inferenceMs: sw.elapsedMilliseconds,
-      modelVersion: 'tflite-int8',
-      quality: quality,
-    );
+  DetectionBox? _bestBoxFor(List<DetectionBox> boxes, DetectorClass target) {
+    for (final b in boxes) {
+      if (b.detectorClass == target) return b;
+    }
+    return null;
   }
 
   void dispose() {
+    detector?.close();
     for (final interpreter in _embedders.values) {
       interpreter.close();
     }
