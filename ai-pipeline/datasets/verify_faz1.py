@@ -75,11 +75,13 @@ def main() -> None:
     cattle_paired = read_manifest(splits_dir / "cattle_paired_manifest.csv")
     cattle_face = read_manifest(splits_dir / "cattle_face_manifest.csv")
     cattle_muzzle = read_manifest(splits_dir / "cattle_muzzle_manifest.csv")
+    sheep_face = read_manifest(splits_dir / "sheep_face_manifest.csv")
     goat_face = read_manifest(splits_dir / "goat_face_manifest.csv")
     goat_det = read_manifest(splits_dir / "goat_detection_manifest.csv")
 
     check_identity_disjoint(cattle_face, "cattle_face")
     check_identity_disjoint(cattle_muzzle, "cattle_muzzle")
+    check_identity_disjoint(sheep_face, "sheep_face")
     check_identity_disjoint(goat_face, "goat_face")
 
     # Sigir yuz ve burun birebir eslesme kontrolu

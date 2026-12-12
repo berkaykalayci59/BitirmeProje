@@ -320,52 +320,58 @@ def prepare_cattle(
     }
 
 
-def prepare_goat_ids(
-    raw_root: Path,
+def prepare_small_ruminant_ids(
+    sources: list[tuple[Path, str, str]],
+    species: str,
+    manifest_name: str,
     splits_dir: Path,
     repo_root: Path,
     seed: int,
     gallery_k: int,
 ) -> dict[str, Any]:
-    id_root = raw_root / "billah_goat" / "dataset_2" / "1selected"
+    """Klasor-bazli koyun/keci birey verilerini tek bir kimlik sizintisiz manifestte toplar."""
     records_by_id: dict[str, list[dict[str, Any]]] = defaultdict(list)
     seen_md5: set[str] = set()
     removed: list[dict[str, Any]] = []
-    near_dup_burst_pairs = 0
+    source_counts: dict[str, int] = defaultdict(int)
 
-    for id_dir in sorted(id_root.iterdir()):
-        if not id_dir.is_dir():
+    for root, prefix, sub_dir in sources:
+        if not root.exists():
             continue
-        cid = f"goat_{id_dir.name}"
-        prev_hashes: list[int] = []
-        for img_path in sorted(id_dir.iterdir()):
-            if not img_path.is_file() or img_path.suffix.lower() not in IMAGE_EXTS:
+        for id_dir in sorted(root.iterdir()):
+            if not id_dir.is_dir():
                 continue
-            digest = md5_file(img_path)
-            if digest in seen_md5:
-                removed.append({"animal_id": cid, "path": rel_posix(img_path, repo_root), "reason": "exact_md5"})
+            img_folder = id_dir / sub_dir if sub_dir else id_dir
+            if not img_folder.exists():
                 continue
-            dh = dhash_64(img_path)
-            if any(hamming_dist(dh, prev) <= 2 for prev in prev_hashes):
-                near_dup_burst_pairs += 1
-            seen_md5.add(digest)
-            prev_hashes.append(dh)
-            w, h, mode = inspect_image_meta(img_path)
-            records_by_id[cid].append(
-                {
-                    "species": "goat_face",
-                    "animal_id": cid,
-                    "image_path": rel_posix(img_path, repo_root),
-                    "width": w,
-                    "height": h,
-                    "color_mode": mode,
-                    "needs_detector_crop": True,  # Tam vucut sahnesi -> YOLOX-Nano goat_face kirpmasi gerekir
-                    "md5": digest,
-                }
-            )
+            cid = f"{prefix}_{id_dir.name}"
+            for img_path in sorted(img_folder.iterdir()):
+                if not img_path.is_file() or img_path.suffix.lower() not in IMAGE_EXTS:
+                    continue
+                digest = md5_file(img_path)
+                if digest in seen_md5:
+                    removed.append(
+                        {"animal_id": cid, "path": rel_posix(img_path, repo_root), "reason": "exact_md5"}
+                    )
+                    continue
+                seen_md5.add(digest)
+                w, h, mode = inspect_image_meta(img_path)
+                records_by_id[cid].append(
+                    {
+                        "species": species,
+                        "animal_id": cid,
+                        "image_path": rel_posix(img_path, repo_root),
+                        "width": w,
+                        "height": h,
+                        "color_mode": mode,
+                        "needs_detector_crop": True,  # Tam sahne -> YOLOX-Nano ile yuz kirpmasi gerekir
+                        "md5": digest,
+                    }
+                )
+                source_counts[prefix] += 1
 
     train_ids, val_ids, test_ids = partition_id_list(
-        sorted(records_by_id.keys()), seed=seed, train_ratio=0.60, val_ratio=0.20
+        sorted(records_by_id.keys()), seed=seed, train_ratio=0.70, val_ratio=0.15
     )
     rows, meta = assign_split_and_roles(records_by_id, train_ids, val_ids, test_ids, gallery_k)
     assert set(train_ids).isdisjoint(val_ids)
@@ -373,7 +379,7 @@ def prepare_goat_ids(
     assert set(val_ids).isdisjoint(test_ids)
 
     write_csv(
-        splits_dir / "goat_face_manifest.csv",
+        splits_dir / manifest_name,
         [
             "species", "animal_id", "split", "role", "image_path",
             "width", "height", "color_mode", "needs_detector_crop", "md5",
@@ -383,10 +389,9 @@ def prepare_goat_ids(
     return {
         **meta,
         "total_images": len(rows),
+        "source_image_counts": dict(source_counts),
         "removed_exact_dups": len(removed),
-        "burst_near_dup_dhash_le2_count": near_dup_burst_pairs,
         "needs_detector_crop": True,
-        "warning": "Yalnizca 10 benzersiz keci ID var; Faz 3'te Koyun->Keci transfer ogrenmesi ve ek veri onerilir.",
         "zero_leakage_verified": True,
     }
 
@@ -504,7 +509,27 @@ def main() -> None:
         "seed": args.seed,
         "gallery_per_known_id": args.gallery_k,
         "cattle_cmpd300": prepare_cattle(args.raw_root, args.splits_dir, repo_root, args.seed, args.gallery_k),
-        "goat_ids_billah_d2": prepare_goat_ids(args.raw_root, args.splits_dir, repo_root, args.seed, args.gallery_k),
+        "sheep_ids_mendeley": prepare_small_ruminant_ids(
+            [(args.raw_root / "mendeley_sheep_id", "mendeley_sheep", "image")],
+            species="sheep_face",
+            manifest_name="sheep_face_manifest.csv",
+            splits_dir=args.splits_dir,
+            repo_root=repo_root,
+            seed=args.seed,
+            gallery_k=args.gallery_k,
+        ),
+        "goat_ids_merged": prepare_small_ruminant_ids(
+            [
+                (args.raw_root / "billah_goat" / "dataset_2" / "1selected", "billah_goat", ""),
+                (args.raw_root / "mendeley_goat_id", "mendeley_goat", "image"),
+            ],
+            species="goat_face",
+            manifest_name="goat_face_manifest.csv",
+            splits_dir=args.splits_dir,
+            repo_root=repo_root,
+            seed=args.seed,
+            gallery_k=args.gallery_k,
+        ),
         "goat_detection_billah_d1": prepare_goat_detection(args.raw_root, args.splits_dir, repo_root, args.seed),
     }
 
