@@ -11,6 +11,44 @@ enum AnimalSpecies {
   final String dbValue;
   final String labelTr;
 
+  /// Türü temsil eden basit görsel/simge (pati ikonu yerine).
+  String get speciesEmoji => switch (this) {
+        AnimalSpecies.cattle => '🐄',
+        AnimalSpecies.sheep => '🐑',
+        AnimalSpecies.goat => '🐐',
+      };
+
+  /// Kayıt ekranında türe göre sunulan örnek ırklar.
+  List<String> get exampleBreeds => switch (this) {
+        AnimalSpecies.cattle => const [
+            'Simental',
+            'Holstein',
+            'Montofon',
+            'Limuzin',
+            'Şarole',
+            'Hereford',
+            'Yerli Kara',
+          ],
+        AnimalSpecies.sheep => const [
+            'Merinos',
+            'Akkaraman',
+            'Morkaraman',
+            'İvesi',
+            'Karayaka',
+            'Kıvırcık',
+            'Sakız',
+          ],
+        AnimalSpecies.goat => const [
+            'Kıl Keçisi',
+            'Saanen',
+            'Ankara Keçisi',
+            'Kilis',
+            'Halep',
+            'Boer',
+            'Malta',
+          ],
+      };
+
   static AnimalSpecies fromDb(String value) {
     return AnimalSpecies.values.firstWhere(
       (s) => s.dbValue == value,

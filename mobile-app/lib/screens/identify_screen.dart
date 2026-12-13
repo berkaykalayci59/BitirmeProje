@@ -134,7 +134,10 @@ class _IdentifyScreenState extends State<IdentifyScreen> {
                 (s) => ButtonSegment<AnimalSpecies>(
                   value: s,
                   label: Text(s.labelTr),
-                  icon: const Icon(Icons.pets),
+                  icon: Text(
+                    s.speciesEmoji,
+                    style: const TextStyle(fontSize: 18),
+                  ),
                 ),
               )
               .toList(),

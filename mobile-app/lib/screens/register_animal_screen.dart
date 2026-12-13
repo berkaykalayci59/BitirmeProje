@@ -242,10 +242,34 @@ class _RegisterAnimalScreenState extends State<RegisterAnimalScreen> {
         const SizedBox(height: 10),
         TextField(
           controller: _breedCtrl,
-          decoration: const InputDecoration(
-            labelText: 'Irk (Örn: Simmental, Akkaraman, Kıl Keçisi)',
-            border: OutlineInputBorder(),
+          decoration: InputDecoration(
+            labelText: 'Irk',
+            hintText: 'Örn: ${_species.exampleBreeds.first}',
+            border: const OutlineInputBorder(),
           ),
+        ),
+        const SizedBox(height: 6),
+        Align(
+          alignment: Alignment.centerLeft,
+          child: Text(
+            '${_species.labelTr} ırk örnekleri (seçmek için dokunun):',
+            style: Theme.of(context).textTheme.bodySmall,
+          ),
+        ),
+        const SizedBox(height: 6),
+        Wrap(
+          spacing: 6,
+          runSpacing: 6,
+          children: _species.exampleBreeds
+              .map(
+                (breed) => ActionChip(
+                  label: Text(breed),
+                  onPressed: _busy
+                      ? null
+                      : () => setState(() => _breedCtrl.text = breed),
+                ),
+              )
+              .toList(),
         ),
         const SizedBox(height: 20),
         const Text(
