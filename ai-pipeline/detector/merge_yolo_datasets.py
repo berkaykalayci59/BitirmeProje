@@ -259,6 +259,13 @@ def main() -> None:
     )
     all_records.extend(
         collect_roboflow_source(
+            args.raw_root / "rf_cow_face_nevosha",
+            "rf_cow_face_nevosha",
+            {"cow face": "cattle_face", "face": "cattle_face", "cattle_face": "cattle_face"},
+        )
+    )
+    all_records.extend(
+        collect_roboflow_source(
             args.raw_root / "rf_sheep_face",
             "rf_sheep_face",
             {"face": "sheep_face", "sheep_face": "sheep_face", "sheep": "sheep_face"},
