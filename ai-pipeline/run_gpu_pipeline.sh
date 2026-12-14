@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# End-to-End GPU Pipeline (Google Colab T4 / EVREN / RTX 3050)
+# Usage: bash ai-pipeline/run_gpu_pipeline.sh [PYTHON_BIN]
+
+PY="${1:-python3}"
+
+echo "=== [Stage 1/4] YOLOX-Nano 5-Class Training + INT8 Export ==="
+"$PY" ai-pipeline/detector/train.py \
+  --data-dir ai-pipeline/data/processed/yolo_5cls \
+  --out-dir ai-pipeline/export/detector \
+  --epochs 60 \
+  --batch-size 16 \
+  --lr 1e-3
+
+"$PY" ai-pipeline/detector/export_tflite.py \
+  --checkpoint ai-pipeline/export/detector/yolox_nano_5cls_best.pt \
+  --data-dir ai-pipeline/data/processed/yolo_5cls \
+  --out-dir ai-pipeline/export/detector \
+  --min-cosine 0.98
+
+echo "=== [Stage 2/4] Cropping Sheep & Goat Face ROIs (YOLOX-Nano + Quality Gate) ==="
+"$PY" ai-pipeline/detector/crop_small_ruminants.py \
+  --checkpoint ai-pipeline/export/detector/yolox_nano_5cls_best.pt \
+  --splits-dir ai-pipeline/data/splits \
+  --out-img-root ai-pipeline/data/processed/cropped_faces \
+  --species both \
+  --min-conf 0.55
+
+echo "=== [Stage 3/4] Training 4x MobileFaceNet + CurricularFace & INT8 Export ==="
+# 3a. Cattle Muzzle (cropped, HorizontalFlip=False)
+"$PY" ai-pipeline/embedder/train.py \
+  --species cattle_muzzle \
+  --manifest ai-pipeline/data/splits/cattle_muzzle_manifest.csv \
+  --out-dir ai-pipeline/export/embedder \
+  --epochs 45 --batch-size 32 --lr 1e-3
+
+"$PY" ai-pipeline/embedder/export_tflite.py \
+  --checkpoint ai-pipeline/export/embedder/mfn_cattle_muzzle_best.pt \
+  --manifest ai-pipeline/data/splits/cattle_muzzle_manifest.csv \
+  --species cattle_muzzle \
+  --out-dir ai-pipeline/export/embedder \
+  --min-cosine 0.995
+
+# 3b. Cattle Face (cropped, HorizontalFlip=False)
+"$PY" ai-pipeline/embedder/train.py \
+  --species cattle_face \
+  --manifest ai-pipeline/data/splits/cattle_face_manifest.csv \
+  --out-dir ai-pipeline/export/embedder \
+  --epochs 45 --batch-size 32 --lr 1e-3
+
+"$PY" ai-pipeline/embedder/export_tflite.py \
+  --checkpoint ai-pipeline/export/embedder/mfn_cattle_face_best.pt \
+  --manifest ai-pipeline/data/splits/cattle_face_manifest.csv \
+  --species cattle_face \
+  --out-dir ai-pipeline/export/embedder \
+  --min-cosine 0.995
+
+# 3c. Sheep Face (ROI-cropped, HorizontalFlip=True)
+"$PY" ai-pipeline/embedder/train.py \
+  --species sheep_face \
+  --manifest ai-pipeline/data/splits/sheep_face_cropped_manifest.csv \
+  --out-dir ai-pipeline/export/embedder \
+  --epochs 50 --batch-size 32 --lr 1e-3
+
+"$PY" ai-pipeline/embedder/export_tflite.py \
+  --checkpoint ai-pipeline/export/embedder/mfn_sheep_face_best.pt \
+  --manifest ai-pipeline/data/splits/sheep_face_cropped_manifest.csv \
+  --species sheep_face \
+  --out-dir ai-pipeline/export/embedder \
+  --min-cosine 0.995
+
+# 3d. Goat Face (ROI-cropped, Sheep -> Goat transfer learning, HorizontalFlip=True)
+"$PY" ai-pipeline/embedder/train.py \
+  --species goat_face \
+  --manifest ai-pipeline/data/splits/goat_face_cropped_manifest.csv \
+  --out-dir ai-pipeline/export/embedder \
+  --epochs 45 --batch-size 32 --lr 7e-4 \
+  --init-weights ai-pipeline/export/embedder/mfn_sheep_face_best.pt
+
+"$PY" ai-pipeline/embedder/export_tflite.py \
+  --checkpoint ai-pipeline/export/embedder/mfn_goat_face_best.pt \
+  --manifest ai-pipeline/data/splits/goat_face_cropped_manifest.csv \
+  --species goat_face \
+  --out-dir ai-pipeline/export/embedder \
+  --min-cosine 0.995
+
+echo "=== [Stage 4/4] Calibrating Thresholds, Hybrid Fusion & Bundling Release ==="
+mkdir -p ai-pipeline/export/release
+"$PY" eval/scripts/calibrate_fusion.py \
+  --detector-tflite ai-pipeline/export/detector/yolox_nano_5cls_int8.tflite \
+  --embedder-dir ai-pipeline/export/embedder \
+  --splits-dir ai-pipeline/data/splits \
+  --out-dir ai-pipeline/export/release \
+  --target-far 0.03
+
+cp ai-pipeline/export/detector/yolox_nano_5cls_int8.tflite ai-pipeline/export/release/
+cp ai-pipeline/export/embedder/mfn_*_int8.tflite ai-pipeline/export/release/
+
+echo "=== ALL DONE! Release files in ai-pipeline/export/release/ ==="
+ls -lh ai-pipeline/export/release/
