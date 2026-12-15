@@ -7,12 +7,16 @@ set -euo pipefail
 PY="${1:-python3}"
 
 echo "=== [Stage 1/4] YOLOX-Nano 5-Class Training + INT8 Export ==="
-"$PY" ai-pipeline/detector/train.py \
-  --data-dir ai-pipeline/data/processed/yolo_5cls \
-  --out-dir ai-pipeline/export/detector \
-  --epochs 60 \
-  --batch-size 16 \
-  --lr 1e-3
+if [[ "${SKIP_DETECTOR_TRAIN:-0}" != "1" ]] || [[ ! -f "ai-pipeline/export/detector/yolox_nano_5cls_best.pt" ]]; then
+  "$PY" ai-pipeline/detector/train.py \
+    --data-dir ai-pipeline/data/processed/yolo_5cls \
+    --out-dir ai-pipeline/export/detector \
+    --epochs 60 \
+    --batch-size 16 \
+    --lr 1e-3
+else
+  echo "Skipping detector/train.py (using existing yolox_nano_5cls_best.pt)"
+fi
 
 "$PY" ai-pipeline/detector/export_tflite.py \
   --checkpoint ai-pipeline/export/detector/yolox_nano_5cls_best.pt \

@@ -90,31 +90,56 @@ def crop_manifest(
 
         with torch.no_grad():
             raw_preds = model(tensor)
-        det = postprocess_detections(raw_preds, input_size=input_size, conf_thresh=min_conf, nms_thresh=0.45)[0]
+        low_thresh = min(min_conf, 0.15)
+        det = postprocess_detections(raw_preds, input_size=input_size, conf_thresh=low_thresh, nms_thresh=0.45)[0]
 
-        face_mask = det["labels"] == target_cls
-        if not face_mask.any():
-            stats["rejected_no_face_or_low_conf"] += 1
-            continue
+        all_boxes = det["boxes_xyxy"]
+        all_scores = det["scores"]
+        all_labels = det["labels"]
 
-        # Pick highest-confidence face ROI
-        face_boxes = det["boxes_xyxy"][face_mask]
-        face_scores = det["scores"][face_mask]
-        best_idx = int(torch.argmax(face_scores).item())
-        bx1, by1, bx2, by2 = face_boxes[best_idx].cpu().tolist()
+        # Tier 1: exact target species face >= min_conf
+        t1 = (all_labels == target_cls) & (all_scores >= min_conf)
+        # Tier 2: any animal face {cattle_face=1, sheep_face=2, goat_face=3} >= min_conf
+        any_face = (all_labels == 1) | (all_labels == 2) | (all_labels == 3)
+        t2 = any_face & (all_scores >= min_conf)
+        # Tier 3: any animal face >= 0.15
+        t3 = any_face & (all_scores >= low_thresh)
 
-        # Map from letterboxed 416x416 back to original image coordinates
-        ox1 = (bx1 - pad_x) / scale
-        oy1 = (by1 - pad_y) / scale
-        ox2 = (bx2 - pad_x) / scale
-        oy2 = (by2 - pad_y) / scale
+        if t1.any():
+            sel_boxes, sel_scores = all_boxes[t1], all_scores[t1]
+            stats["strict_target"] += 1
+        elif t2.any():
+            sel_boxes, sel_scores = all_boxes[t2], all_scores[t2]
+            stats["fallback_other_face"] += 1
+        elif t3.any():
+            sel_boxes, sel_scores = all_boxes[t3], all_scores[t3]
+            stats["fallback_low_conf_face"] += 1
+        else:
+            sel_boxes, sel_scores = None, None
 
-        bw = ox2 - ox1
-        bh = oy2 - oy1
-        ox1 = max(0, int(round(ox1 - bw * margin_ratio)))
-        oy1 = max(0, int(round(oy1 - bh * margin_ratio)))
-        ox2 = min(orig_w, int(round(ox2 + bw * margin_ratio)))
-        oy2 = min(orig_h, int(round(oy2 + bh * margin_ratio)))
+        if sel_boxes is not None:
+            best_idx = int(torch.argmax(sel_scores).item())
+            bx1, by1, bx2, by2 = sel_boxes[best_idx].cpu().tolist()
+
+            # Map from letterboxed 416x416 back to original image coordinates
+            ox1 = (bx1 - pad_x) / scale
+            oy1 = (by1 - pad_y) / scale
+            ox2 = (bx2 - pad_x) / scale
+            oy2 = (by2 - pad_y) / scale
+
+            bw = ox2 - ox1
+            bh = oy2 - oy1
+            ox1 = max(0, int(round(ox1 - bw * margin_ratio)))
+            oy1 = max(0, int(round(oy1 - bh * margin_ratio)))
+            ox2 = min(orig_w, int(round(ox2 + bw * margin_ratio)))
+            oy2 = min(orig_h, int(round(oy2 + bh * margin_ratio)))
+        else:
+            # Tier 4: centered portrait fallback (excludes edges/background/handler feet)
+            ox1 = int(round(orig_w * 0.15))
+            ox2 = int(round(orig_w * 0.85))
+            oy1 = int(round(orig_h * 0.10))
+            oy2 = int(round(orig_h * 0.85))
+            stats["fallback_center_crop"] += 1
 
         if ox2 <= ox1 or oy2 <= oy1:
             stats["rejected_invalid_box"] += 1

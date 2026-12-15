@@ -91,9 +91,11 @@ def main() -> int:
     if tf_out.exists():
         shutil.rmtree(tf_out)
 
-    onnx2tf_exe = Path(sys.executable).parent / ("onnx2tf.exe" if sys.platform == "win32" else "onnx2tf")
+    onnx2tf_exe = shutil.which("onnx2tf") or str(
+        Path(sys.executable).parent / ("onnx2tf.exe" if sys.platform == "win32" else "onnx2tf")
+    )
     cmd = [
-        str(onnx2tf_exe),
+        onnx2tf_exe,
         "-i", str(onnx_path),
         "-o", str(tf_out),
         "-tb", "tf_converter",

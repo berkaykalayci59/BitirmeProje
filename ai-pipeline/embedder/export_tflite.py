@@ -77,9 +77,11 @@ def main() -> None:
     if tf_out.exists():
         shutil.rmtree(tf_out)
 
-    onnx2tf_exe = Path(sys.executable).parent / ("onnx2tf.exe" if sys.platform == "win32" else "onnx2tf")
+    onnx2tf_exe = shutil.which("onnx2tf") or str(
+        Path(sys.executable).parent / ("onnx2tf.exe" if sys.platform == "win32" else "onnx2tf")
+    )
     cmd = [
-        str(onnx2tf_exe),
+        onnx2tf_exe,
         "-i", str(onnx_path),
         "-o", str(tf_out),
         "-tb", "tf_converter",
@@ -89,9 +91,11 @@ def main() -> None:
     ]
     subprocess.run(cmd, check=True)
 
-    int8_src = tf_out / f"{onnx_path.stem}_integer_quant.tflite"
+    # Metrik ogrenmede tam aktivasyon INT8 kuantalama 512-d kosinus acisini bozabildigi icin
+    # agirliklari INT8, aktivasyonlari FP32 tutan dynamic_range_quant tercih edilir (~1.31 MB, cos ~0.9997).
+    int8_src = tf_out / f"{onnx_path.stem}_dynamic_range_quant.tflite"
     if not int8_src.exists():
-        candidates = [
+        candidates = list(tf_out.glob("*_dynamic_range_quant.tflite")) or [
             p for p in tf_out.glob("*_integer_quant.tflite")
             if "full_" not in p.name and "int16" not in p.name
         ]
