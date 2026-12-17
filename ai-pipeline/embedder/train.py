@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import os
 import random
 import sys
 from collections import defaultdict
@@ -191,6 +192,12 @@ def main() -> None:
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--init-weights", type=Path, default=None)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--num-workers",
+        type=int,
+        default=(0 if os.name == "nt" else 2),
+        help="DataLoader worker sayisi (Linux/Colab'da 2 hizlandirir)",
+    )
     parser.add_argument("--max-steps", type=int, default=0, help="0=tum epoch, >0 ise smoke test")
     args = parser.parse_args()
 
@@ -212,8 +219,20 @@ def main() -> None:
 
     train_ds = BiometricROIDataset(train_rows, spec, args.species, is_train=True, id_to_idx=id_to_idx)
     val_ds = BiometricROIDataset(val_rows, spec, args.species, is_train=False)
-    train_loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, num_workers=0)
-    val_loader = DataLoader(val_ds, batch_size=args.batch_size, shuffle=False, num_workers=0)
+    train_loader = DataLoader(
+        train_ds,
+        batch_size=args.batch_size,
+        shuffle=True,
+        num_workers=args.num_workers,
+        pin_memory=torch.cuda.is_available(),
+    )
+    val_loader = DataLoader(
+        val_ds,
+        batch_size=args.batch_size,
+        shuffle=False,
+        num_workers=args.num_workers,
+        pin_memory=torch.cuda.is_available(),
+    )
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = MobileFaceNet(512).to(device)

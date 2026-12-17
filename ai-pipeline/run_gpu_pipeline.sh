@@ -18,77 +18,117 @@ else
   echo "Skipping detector/train.py (using existing yolox_nano_5cls_best.pt)"
 fi
 
-"$PY" ai-pipeline/detector/export_tflite.py \
-  --checkpoint ai-pipeline/export/detector/yolox_nano_5cls_best.pt \
-  --data-dir ai-pipeline/data/processed/yolo_5cls \
-  --out-dir ai-pipeline/export/detector \
-  --min-cosine 0.98
+if [[ "${RESUME_EXISTING:-0}" == "1" ]] && [[ -f "ai-pipeline/export/detector/yolox_nano_5cls_int8.tflite" ]]; then
+  echo "Skipping detector/export_tflite.py (existing yolox_nano_5cls_int8.tflite found)"
+else
+  "$PY" ai-pipeline/detector/export_tflite.py \
+    --checkpoint ai-pipeline/export/detector/yolox_nano_5cls_best.pt \
+    --data-dir ai-pipeline/data/processed/yolo_5cls \
+    --out-dir ai-pipeline/export/detector \
+    --min-cosine 0.98
+fi
 
 echo "=== [Stage 2/4] Cropping Sheep & Goat Face ROIs (YOLOX-Nano + Quality Gate) ==="
-"$PY" ai-pipeline/detector/crop_small_ruminants.py \
-  --checkpoint ai-pipeline/export/detector/yolox_nano_5cls_best.pt \
-  --splits-dir ai-pipeline/data/splits \
-  --out-img-root ai-pipeline/data/processed/cropped_faces \
-  --species both \
-  --min-conf 0.55
+if [[ "${RESUME_EXISTING:-0}" == "1" ]] && [[ -f "ai-pipeline/data/splits/sheep_face_cropped_manifest.csv" ]] && [[ -f "ai-pipeline/data/splits/goat_face_cropped_manifest.csv" ]]; then
+  echo "Skipping crop_small_ruminants.py (cropped manifests already exist)"
+else
+  "$PY" ai-pipeline/detector/crop_small_ruminants.py \
+    --checkpoint ai-pipeline/export/detector/yolox_nano_5cls_best.pt \
+    --splits-dir ai-pipeline/data/splits \
+    --out-img-root ai-pipeline/data/processed/cropped_faces \
+    --species both \
+    --min-conf 0.55
+fi
 
 echo "=== [Stage 3/4] Training 4x MobileFaceNet + CurricularFace & INT8 Export ==="
 # 3a. Cattle Muzzle (cropped, HorizontalFlip=False)
-"$PY" ai-pipeline/embedder/train.py \
-  --species cattle_muzzle \
-  --manifest ai-pipeline/data/splits/cattle_muzzle_manifest.csv \
-  --out-dir ai-pipeline/export/embedder \
-  --epochs 45 --batch-size 32 --lr 1e-3
+if [[ "${RESUME_EXISTING:-0}" == "1" ]] && [[ -f "ai-pipeline/export/embedder/mfn_cattle_muzzle_best.pt" ]]; then
+  echo "Skipping cattle_muzzle train (existing mfn_cattle_muzzle_best.pt found)"
+else
+  "$PY" ai-pipeline/embedder/train.py \
+    --species cattle_muzzle \
+    --manifest ai-pipeline/data/splits/cattle_muzzle_manifest.csv \
+    --out-dir ai-pipeline/export/embedder \
+    --epochs 45 --batch-size 32 --lr 1e-3
+fi
 
-"$PY" ai-pipeline/embedder/export_tflite.py \
-  --checkpoint ai-pipeline/export/embedder/mfn_cattle_muzzle_best.pt \
-  --manifest ai-pipeline/data/splits/cattle_muzzle_manifest.csv \
-  --species cattle_muzzle \
-  --out-dir ai-pipeline/export/embedder \
-  --min-cosine 0.995
+if [[ "${RESUME_EXISTING:-0}" == "1" ]] && [[ -f "ai-pipeline/export/embedder/mfn_cattle_muzzle_int8.tflite" ]]; then
+  echo "Skipping cattle_muzzle export (existing mfn_cattle_muzzle_int8.tflite found)"
+else
+  "$PY" ai-pipeline/embedder/export_tflite.py \
+    --checkpoint ai-pipeline/export/embedder/mfn_cattle_muzzle_best.pt \
+    --manifest ai-pipeline/data/splits/cattle_muzzle_manifest.csv \
+    --species cattle_muzzle \
+    --out-dir ai-pipeline/export/embedder \
+    --min-cosine 0.995
+fi
 
 # 3b. Cattle Face (cropped, HorizontalFlip=False)
-"$PY" ai-pipeline/embedder/train.py \
-  --species cattle_face \
-  --manifest ai-pipeline/data/splits/cattle_face_manifest.csv \
-  --out-dir ai-pipeline/export/embedder \
-  --epochs 45 --batch-size 32 --lr 1e-3
+if [[ "${RESUME_EXISTING:-0}" == "1" ]] && [[ -f "ai-pipeline/export/embedder/mfn_cattle_face_best.pt" ]]; then
+  echo "Skipping cattle_face train (existing mfn_cattle_face_best.pt found)"
+else
+  "$PY" ai-pipeline/embedder/train.py \
+    --species cattle_face \
+    --manifest ai-pipeline/data/splits/cattle_face_manifest.csv \
+    --out-dir ai-pipeline/export/embedder \
+    --epochs 45 --batch-size 32 --lr 1e-3
+fi
 
-"$PY" ai-pipeline/embedder/export_tflite.py \
-  --checkpoint ai-pipeline/export/embedder/mfn_cattle_face_best.pt \
-  --manifest ai-pipeline/data/splits/cattle_face_manifest.csv \
-  --species cattle_face \
-  --out-dir ai-pipeline/export/embedder \
-  --min-cosine 0.995
+if [[ "${RESUME_EXISTING:-0}" == "1" ]] && [[ -f "ai-pipeline/export/embedder/mfn_cattle_face_int8.tflite" ]]; then
+  echo "Skipping cattle_face export (existing mfn_cattle_face_int8.tflite found)"
+else
+  "$PY" ai-pipeline/embedder/export_tflite.py \
+    --checkpoint ai-pipeline/export/embedder/mfn_cattle_face_best.pt \
+    --manifest ai-pipeline/data/splits/cattle_face_manifest.csv \
+    --species cattle_face \
+    --out-dir ai-pipeline/export/embedder \
+    --min-cosine 0.995
+fi
 
 # 3c. Sheep Face (ROI-cropped, HorizontalFlip=True)
-"$PY" ai-pipeline/embedder/train.py \
-  --species sheep_face \
-  --manifest ai-pipeline/data/splits/sheep_face_cropped_manifest.csv \
-  --out-dir ai-pipeline/export/embedder \
-  --epochs 50 --batch-size 32 --lr 1e-3
+if [[ "${RESUME_EXISTING:-0}" == "1" ]] && [[ -f "ai-pipeline/export/embedder/mfn_sheep_face_best.pt" ]]; then
+  echo "Skipping sheep_face train (existing mfn_sheep_face_best.pt found)"
+else
+  "$PY" ai-pipeline/embedder/train.py \
+    --species sheep_face \
+    --manifest ai-pipeline/data/splits/sheep_face_cropped_manifest.csv \
+    --out-dir ai-pipeline/export/embedder \
+    --epochs 50 --batch-size 32 --lr 1e-3
+fi
 
-"$PY" ai-pipeline/embedder/export_tflite.py \
-  --checkpoint ai-pipeline/export/embedder/mfn_sheep_face_best.pt \
-  --manifest ai-pipeline/data/splits/sheep_face_cropped_manifest.csv \
-  --species sheep_face \
-  --out-dir ai-pipeline/export/embedder \
-  --min-cosine 0.995
+if [[ "${RESUME_EXISTING:-0}" == "1" ]] && [[ -f "ai-pipeline/export/embedder/mfn_sheep_face_int8.tflite" ]]; then
+  echo "Skipping sheep_face export (existing mfn_sheep_face_int8.tflite found)"
+else
+  "$PY" ai-pipeline/embedder/export_tflite.py \
+    --checkpoint ai-pipeline/export/embedder/mfn_sheep_face_best.pt \
+    --manifest ai-pipeline/data/splits/sheep_face_cropped_manifest.csv \
+    --species sheep_face \
+    --out-dir ai-pipeline/export/embedder \
+    --min-cosine 0.995
+fi
 
 # 3d. Goat Face (ROI-cropped, Sheep -> Goat transfer learning, HorizontalFlip=True)
-"$PY" ai-pipeline/embedder/train.py \
-  --species goat_face \
-  --manifest ai-pipeline/data/splits/goat_face_cropped_manifest.csv \
-  --out-dir ai-pipeline/export/embedder \
-  --epochs 45 --batch-size 32 --lr 7e-4 \
-  --init-weights ai-pipeline/export/embedder/mfn_sheep_face_best.pt
+if [[ "${RESUME_EXISTING:-0}" == "1" ]] && [[ -f "ai-pipeline/export/embedder/mfn_goat_face_best.pt" ]]; then
+  echo "Skipping goat_face train (existing mfn_goat_face_best.pt found)"
+else
+  "$PY" ai-pipeline/embedder/train.py \
+    --species goat_face \
+    --manifest ai-pipeline/data/splits/goat_face_cropped_manifest.csv \
+    --out-dir ai-pipeline/export/embedder \
+    --epochs 45 --batch-size 32 --lr 7e-4 \
+    --init-weights ai-pipeline/export/embedder/mfn_sheep_face_best.pt
+fi
 
-"$PY" ai-pipeline/embedder/export_tflite.py \
-  --checkpoint ai-pipeline/export/embedder/mfn_goat_face_best.pt \
-  --manifest ai-pipeline/data/splits/goat_face_cropped_manifest.csv \
-  --species goat_face \
-  --out-dir ai-pipeline/export/embedder \
-  --min-cosine 0.995
+if [[ "${RESUME_EXISTING:-0}" == "1" ]] && [[ -f "ai-pipeline/export/embedder/mfn_goat_face_int8.tflite" ]]; then
+  echo "Skipping goat_face export (existing mfn_goat_face_int8.tflite found)"
+else
+  "$PY" ai-pipeline/embedder/export_tflite.py \
+    --checkpoint ai-pipeline/export/embedder/mfn_goat_face_best.pt \
+    --manifest ai-pipeline/data/splits/goat_face_cropped_manifest.csv \
+    --species goat_face \
+    --out-dir ai-pipeline/export/embedder \
+    --min-cosine 0.995
+fi
 
 echo "=== [Stage 4/4] Calibrating Thresholds, Hybrid Fusion & Bundling Release ==="
 mkdir -p ai-pipeline/export/release
