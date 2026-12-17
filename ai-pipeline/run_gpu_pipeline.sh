@@ -85,7 +85,7 @@ else
     --min-cosine 0.995
 fi
 
-# 3c. Sheep Face (ROI-cropped, HorizontalFlip=True)
+# 3c. Sheep Face (ROI-cropped, Cattle Face -> Sheep Face transfer learning, HorizontalFlip=True)
 if [[ "${RESUME_EXISTING:-0}" == "1" ]] && [[ -f "ai-pipeline/export/embedder/mfn_sheep_face_best.pt" ]]; then
   echo "Skipping sheep_face train (existing mfn_sheep_face_best.pt found)"
 else
@@ -93,7 +93,8 @@ else
     --species sheep_face \
     --manifest ai-pipeline/data/splits/sheep_face_cropped_manifest.csv \
     --out-dir ai-pipeline/export/embedder \
-    --epochs 50 --batch-size 32 --lr 1e-3
+    --epochs 50 --batch-size 32 --lr 7e-4 \
+    --init-weights ai-pipeline/export/embedder/mfn_cattle_face_best.pt
 fi
 
 if [[ "${RESUME_EXISTING:-0}" == "1" ]] && [[ -f "ai-pipeline/export/embedder/mfn_sheep_face_int8.tflite" ]]; then
@@ -137,7 +138,7 @@ mkdir -p ai-pipeline/export/release
   --embedder-dir ai-pipeline/export/embedder \
   --splits-dir ai-pipeline/data/splits \
   --out-dir ai-pipeline/export/release \
-  --target-far 0.03
+  --target-far 0.02
 
 cp ai-pipeline/export/detector/yolox_nano_5cls_int8.tflite ai-pipeline/export/release/
 cp ai-pipeline/export/embedder/mfn_*_int8.tflite ai-pipeline/export/release/

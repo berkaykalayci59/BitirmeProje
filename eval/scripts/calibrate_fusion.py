@@ -103,6 +103,12 @@ def eval_scores(
     }
 
 
+def _calibration_score(m: Dict[str, float], target_far: float, tau: float) -> float:
+    """Strongly penalizes FAR > target_far and breaks ties toward safer higher tau."""
+    penalty = max(0.0, m["FAR"] - target_far) * 100.0
+    return m["open_top1"] + 0.5 * m["TRR"] + 0.01 * tau - penalty
+
+
 def calibrate_single_modality(
     val_data: Dict[str, List[Tuple[str, str, np.ndarray]]],
     target_far: float = 0.03,
@@ -126,9 +132,7 @@ def calibrate_single_modality(
     best_score = -1e9
     for tau in np.linspace(0.30, 0.90, 121):
         m = eval_scores(k_sims_arr, k_preds, k_trues, u_sims_arr, float(tau))
-        # Strongly reward meeting FAR <= target_far, then maximize open_top1 + TRR
-        penalty = max(0.0, m["FAR"] - target_far) * 20.0
-        score = m["open_top1"] + 0.5 * m["TRR"] - penalty
+        score = _calibration_score(m, target_far, float(tau))
         if score > best_score:
             best_score = score
             best_tau = float(tau)
@@ -284,8 +288,7 @@ def main() -> int:
         for w in np.linspace(0.50, 0.85, 8):
             for tau in np.linspace(0.30, 0.90, 61):
                 hm = eval_hybrid_scores(common_ids, m_mat_c, f_mat_c, val_k_pairs, val_u_pairs, float(w), float(tau))
-                penalty = max(0.0, hm["FAR"] - args.target_far) * 20.0
-                score = hm["open_top1"] + 0.5 * hm["TRR"] - penalty
+                score = _calibration_score(hm, args.target_far, float(tau))
                 if score > best_score:
                     best_score = score
                     best_w_muzzle = round(float(w), 2)

@@ -23,6 +23,58 @@ from datasets.preprocess import letterbox_rgb, load_rgb_image
 CATTLE_CLASS_IDS = {0, 1}  # cattle_muzzle, cattle_face -> NEVER horizontal-flip
 
 
+def _random_zoom_crop(
+    img_rgb: np.ndarray,
+    raw_boxes: Sequence[Tuple[int, float, float, float, float]],
+    rng: random.Random,
+    prob: float = 0.60,
+) -> Tuple[np.ndarray, List[Tuple[int, float, float, float, float]]]:
+    """Randomly zooms in around a GT box so small-scale classes gain close-up training views."""
+    if not raw_boxes or rng.random() >= prob:
+        return img_rgb, list(raw_boxes)
+
+    h, w = img_rgb.shape[:2]
+    _, ncx, ncy, nw, nh = rng.choice(raw_boxes)
+    if nw >= 0.65 and nh >= 0.65:
+        return img_rgb, list(raw_boxes)
+
+    bw, bh = max(nw * w, 8.0), max(nh * h, 8.0)
+    target_occ = rng.uniform(0.30, 0.72)
+    side = max(int(round(max(bw, bh) / target_occ)), 64)
+    cw, ch = min(side, w), min(side, h)
+    if cw >= w * 0.95 and ch >= h * 0.95:
+        return img_rgb, list(raw_boxes)
+
+    cx_px, cy_px = ncx * w, ncy * h
+    jitter_x = rng.uniform(-0.15, 0.15) * cw
+    jitter_y = rng.uniform(-0.15, 0.15) * ch
+    x0 = int(round(min(max(cx_px - cw * 0.5 + jitter_x, 0.0), float(w - cw))))
+    y0 = int(round(min(max(cy_px - ch * 0.5 + jitter_y, 0.0), float(h - ch))))
+    x1, y1 = x0 + cw, y0 + ch
+
+    kept: List[Tuple[int, float, float, float, float]] = []
+    for cid, bcx, bcy, bnw, bnh in raw_boxes:
+        ox1 = (bcx - bnw * 0.5) * w
+        oy1 = (bcy - bnh * 0.5) * h
+        ox2 = (bcx + bnw * 0.5) * w
+        oy2 = (bcy + bnh * 0.5) * h
+        orig_area = max((ox2 - ox1) * (oy2 - oy1), 1.0)
+
+        ix1, iy1 = max(ox1, float(x0)), max(oy1, float(y0))
+        ix2, iy2 = min(ox2, float(x1)), min(oy2, float(y1))
+        iw, ih = max(0.0, ix2 - ix1), max(0.0, iy2 - iy1)
+        if (iw * ih) / orig_area < 0.40 or iw < 4.0 or ih < 4.0:
+            continue
+
+        ncx_c = ((ix1 + ix2) * 0.5 - x0) / cw
+        ncy_c = ((iy1 + iy2) * 0.5 - y0) / ch
+        kept.append((cid, ncx_c, ncy_c, iw / cw, ih / ch))
+
+    if not kept:
+        return img_rgb, list(raw_boxes)
+    return np.ascontiguousarray(img_rgb[y0:y1, x0:x1]), kept
+
+
 class YOLODetectionDataset(Dataset):
     """Reads YOLO-format images & labels, applies letterbox(416x416, 114), and returns CHW float32 [0,1]."""
 
@@ -91,6 +143,8 @@ class YOLODetectionDataset(Dataset):
     def __getitem__(self, idx: int) -> Tuple[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         img_path, _, raw_boxes = self.samples[idx]
         img_rgb = load_rgb_image(img_path)
+        if self.augment:
+            img_rgb, raw_boxes = _random_zoom_crop(img_rgb, raw_boxes, self.rng)
         orig_h, orig_w = img_rgb.shape[:2]
 
         # Letterbox to 416x416 with pad=114

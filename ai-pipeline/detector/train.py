@@ -162,7 +162,7 @@ def main() -> int:
             num_workers=0,
         )
     else:
-        weights = train_ds.compute_sample_weights(power=0.75, max_weight=15.0)
+        weights = train_ds.compute_sample_weights(power=0.5, max_weight=5.0)
         sampler = WeightedRandomSampler(weights, num_samples=len(train_ds), replacement=True)
         train_loader = DataLoader(
             train_ds,
