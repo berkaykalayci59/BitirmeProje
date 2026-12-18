@@ -90,20 +90,27 @@ def crop_manifest(
 
         with torch.no_grad():
             raw_preds = model(tensor)
-        low_thresh = min(min_conf, 0.15)
+        low_thresh = min(min_conf, 0.30)
         det = postprocess_detections(raw_preds, input_size=input_size, conf_thresh=low_thresh, nms_thresh=0.45)[0]
 
         all_boxes = det["boxes_xyxy"]
         all_scores = det["scores"]
         all_labels = det["labels"]
 
+        # Exclude full-frame cattle_face (cls=1) or degenerate >75% frame boxes and tiny <28px patches
+        bw_lb = all_boxes[:, 2] - all_boxes[:, 0]
+        bh_lb = all_boxes[:, 3] - all_boxes[:, 1]
+        img_area_lb = max(float(orig_w * scale * orig_h * scale), 1.0)
+        area_frac = (bw_lb * bh_lb) / img_area_lb
+        valid_geom = (bw_lb >= 28.0) & (bh_lb >= 28.0) & (area_frac <= 0.75)
+
         # Tier 1: exact target species face >= min_conf
-        t1 = (all_labels == target_cls) & (all_scores >= min_conf)
-        # Tier 2: any animal face {cattle_face=1, sheep_face=2, goat_face=3} >= min_conf
-        any_face = (all_labels == 1) | (all_labels == 2) | (all_labels == 3)
-        t2 = any_face & (all_scores >= min_conf)
-        # Tier 3: any animal face >= 0.15
-        t3 = any_face & (all_scores >= low_thresh)
+        t1 = valid_geom & (all_labels == target_cls) & (all_scores >= min_conf)
+        # Tier 2: small-ruminant face {sheep_face=2, goat_face=3} >= min_conf (never cls=1 cattle_face)
+        any_sr_face = (all_labels == 2) | (all_labels == 3)
+        t2 = valid_geom & any_sr_face & (all_scores >= min_conf)
+        # Tier 3: small-ruminant face >= 0.30
+        t3 = valid_geom & any_sr_face & (all_scores >= low_thresh)
 
         if t1.any():
             sel_boxes, sel_scores = all_boxes[t1], all_scores[t1]
@@ -134,11 +141,11 @@ def crop_manifest(
             ox2 = min(orig_w, int(round(ox2 + bw * margin_ratio)))
             oy2 = min(orig_h, int(round(oy2 + bh * margin_ratio)))
         else:
-            # Tier 4: centered portrait fallback (excludes edges/background/handler feet)
-            ox1 = int(round(orig_w * 0.15))
-            ox2 = int(round(orig_w * 0.85))
-            oy1 = int(round(orig_h * 0.10))
-            oy2 = int(round(orig_h * 0.85))
+            # Tier 4: centered head-region fallback (excludes handler torso at top and feet at bottom)
+            ox1 = int(round(orig_w * 0.18))
+            ox2 = int(round(orig_w * 0.82))
+            oy1 = int(round(orig_h * 0.18))
+            oy2 = int(round(orig_h * 0.78))
             stats["fallback_center_crop"] += 1
 
         if ox2 <= ox1 or oy2 <= oy1:
