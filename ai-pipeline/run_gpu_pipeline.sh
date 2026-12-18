@@ -5,6 +5,19 @@ set -euo pipefail
 # Usage: bash ai-pipeline/run_gpu_pipeline.sh [PYTHON_BIN]
 
 PY="${1:-python3}"
+BACKUP_DIR="${BACKUP_DIR:-}"
+
+backup_to_drive() {
+  local subdir="$1"
+  shift
+  if [[ -n "$BACKUP_DIR" ]]; then
+    mkdir -p "$BACKUP_DIR/$subdir"
+    for f in "$@"; do
+      [[ -e "$f" ]] && cp -f "$f" "$BACKUP_DIR/$subdir/" || true
+    done
+    echo "Backed up $# item(s) to $BACKUP_DIR/$subdir/"
+  fi
+}
 
 echo "=== [Stage 1/4] YOLOX-Nano 5-Class Training + INT8 Export ==="
 if [[ "${SKIP_DETECTOR_TRAIN:-0}" != "1" ]] || [[ ! -f "ai-pipeline/export/detector/yolox_nano_5cls_best.pt" ]]; then
@@ -27,6 +40,7 @@ else
     --out-dir ai-pipeline/export/detector \
     --min-cosine 0.98
 fi
+backup_to_drive "checkpoints" ai-pipeline/export/detector/yolox_nano_5cls_best.pt ai-pipeline/export/detector/yolox_nano_5cls_last.pt ai-pipeline/export/detector/yolox_nano_5cls_int8.tflite
 
 echo "=== [Stage 2/4] Cropping Sheep & Goat Face ROIs (YOLOX-Nano + Quality Gate) ==="
 if [[ "${RESUME_EXISTING:-0}" == "1" ]] && [[ -f "ai-pipeline/data/splits/sheep_face_cropped_manifest.csv" ]] && [[ -f "ai-pipeline/data/splits/goat_face_cropped_manifest.csv" ]]; then
@@ -62,6 +76,7 @@ else
     --out-dir ai-pipeline/export/embedder \
     --min-cosine 0.995
 fi
+backup_to_drive "checkpoints" ai-pipeline/export/embedder/mfn_cattle_muzzle_best.pt ai-pipeline/export/embedder/mfn_cattle_muzzle_int8.tflite
 
 # 3b. Cattle Face (cropped, HorizontalFlip=False)
 if [[ "${RESUME_EXISTING:-0}" == "1" ]] && [[ -f "ai-pipeline/export/embedder/mfn_cattle_face_best.pt" ]]; then
@@ -84,6 +99,7 @@ else
     --out-dir ai-pipeline/export/embedder \
     --min-cosine 0.995
 fi
+backup_to_drive "checkpoints" ai-pipeline/export/embedder/mfn_cattle_face_best.pt ai-pipeline/export/embedder/mfn_cattle_face_int8.tflite
 
 # 3c. Sheep Face (ROI-cropped, Cattle Face -> Sheep Face transfer learning, HorizontalFlip=True)
 if [[ "${RESUME_EXISTING:-0}" == "1" ]] && [[ -f "ai-pipeline/export/embedder/mfn_sheep_face_best.pt" ]]; then
@@ -107,6 +123,7 @@ else
     --out-dir ai-pipeline/export/embedder \
     --min-cosine 0.995
 fi
+backup_to_drive "checkpoints" ai-pipeline/export/embedder/mfn_sheep_face_best.pt ai-pipeline/export/embedder/mfn_sheep_face_int8.tflite
 
 # 3d. Goat Face (ROI-cropped, Sheep -> Goat transfer learning, HorizontalFlip=True)
 if [[ "${RESUME_EXISTING:-0}" == "1" ]] && [[ -f "ai-pipeline/export/embedder/mfn_goat_face_best.pt" ]]; then
@@ -130,6 +147,7 @@ else
     --out-dir ai-pipeline/export/embedder \
     --min-cosine 0.995
 fi
+backup_to_drive "checkpoints" ai-pipeline/export/embedder/mfn_goat_face_best.pt ai-pipeline/export/embedder/mfn_goat_face_int8.tflite
 
 echo "=== [Stage 4/4] Calibrating Thresholds, Hybrid Fusion & Bundling Release ==="
 mkdir -p ai-pipeline/export/release
@@ -142,6 +160,7 @@ mkdir -p ai-pipeline/export/release
 
 cp ai-pipeline/export/detector/yolox_nano_5cls_int8.tflite ai-pipeline/export/release/
 cp ai-pipeline/export/embedder/mfn_*_int8.tflite ai-pipeline/export/release/
+backup_to_drive "release" ai-pipeline/export/release/*
 
 echo "=== ALL DONE! Release files in ai-pipeline/export/release/ ==="
 ls -lh ai-pipeline/export/release/
