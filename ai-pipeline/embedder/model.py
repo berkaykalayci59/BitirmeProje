@@ -95,6 +95,67 @@ class MobileFaceNet(nn.Module):
         return x.flatten(1)
 
 
+class MobileNetV2Embedder(nn.Module):
+    """ImageNet-pretrained MobileNetV2 -> 512-d raw embedding (TFLite compatible).
+
+    Accepts the locked Dart/Python `[-1, 1]` input contract (`(px - 127.5) / 128.0`)
+    and internally remaps to ImageNet normalization via constant `(1, 3, 1, 1)` affine
+    buffers so pretrained features activate properly from epoch 1.
+    """
+
+    def __init__(
+        self,
+        embedding_dim: int = 512,
+        pretrained: bool = True,
+        dropout: float = 0.2,
+    ) -> None:
+        super().__init__()
+        from torchvision.models import MobileNet_V2_Weights, mobilenet_v2
+
+        weights = MobileNet_V2_Weights.IMAGENET1K_V1 if pretrained else None
+        base = mobilenet_v2(weights=weights)
+        self.features = base.features
+        self.pool = nn.AvgPool2d(kernel_size=4, stride=1)  # 112x112 -> 4x4 -> 1x1
+        self.drop = nn.Dropout(p=dropout) if dropout > 0.0 else nn.Identity()
+        self.head = nn.Sequential(
+            nn.Conv2d(1280, embedding_dim, kernel_size=1, stride=1, padding=0, bias=False),
+            nn.BatchNorm2d(embedding_dim),
+        )
+
+        mean = torch.tensor([0.485, 0.456, 0.406], dtype=torch.float32).view(1, 3, 1, 1)
+        std = torch.tensor([0.229, 0.224, 0.225], dtype=torch.float32).view(1, 3, 1, 1)
+        # x = (px - 127.5) / 128.0 -> p01 = x * (128/255) + (127.5/255)
+        scale = (128.0 / 255.0) / std
+        shift = ((127.5 / 255.0) - mean) / std
+        self.register_buffer("in_scale", scale)
+        self.register_buffer("in_shift", shift)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = x * self.in_scale + self.in_shift
+        x = self.features(x)
+        x = self.pool(x)
+        x = self.drop(x)
+        x = self.head(x)
+        return x.flatten(1)
+
+
+def build_embedder(
+    backbone: str = "mobilefacenet",
+    embedding_dim: int = 512,
+    pretrained: bool = True,
+    dropout: float = 0.2,
+) -> nn.Module:
+    if backbone == "mobilefacenet":
+        return MobileFaceNet(embedding_dim=embedding_dim)
+    if backbone == "mobilenet_v2":
+        return MobileNetV2Embedder(
+            embedding_dim=embedding_dim,
+            pretrained=pretrained,
+            dropout=dropout,
+        )
+    raise ValueError(f"Unsupported backbone: {backbone}")
+
+
 class CurricularFaceHead(nn.Module):
     """CurricularFace (CVPR 2020): Zor orneklere adaptif acisal marj kaybi."""
 

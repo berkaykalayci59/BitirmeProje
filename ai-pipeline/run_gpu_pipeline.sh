@@ -124,7 +124,7 @@ else
 fi
 backup_to_drive "checkpoints" ai-pipeline/export/embedder/mfn_cattle_face_best.pt ai-pipeline/export/embedder/mfn_cattle_face_int8.tflite
 
-# 3c. Sheep Face (ROI-cropped, Cattle Face -> Sheep Face transfer learning, HorizontalFlip=True)
+# 3c. Sheep Face (ROI-cropped, ImageNet-pretrained MobileNetV2, HorizontalFlip=True)
 if [[ "${RESUME_EXISTING:-0}" == "1" ]] && [[ -f "ai-pipeline/export/embedder/mfn_sheep_face_best.pt" ]]; then
   echo "Skipping sheep_face train (existing mfn_sheep_face_best.pt found)"
 else
@@ -132,7 +132,11 @@ else
     --species sheep_face \
     --manifest ai-pipeline/data/splits/sheep_face_cropped_manifest.csv \
     --out-dir ai-pipeline/export/embedder \
-    --epochs 50 --batch-size 32 --lr 7e-4 \
+    --backbone "${SR_BACKBONE:-mobilenet_v2}" \
+    --margin "${SR_MARGIN:-0.35}" \
+    --scale "${SR_SCALE:-32.0}" \
+    --backbone-lr-mult "${SR_BACKBONE_LR_MULT:-0.3}" \
+    --epochs "${SR_EPOCHS:-45}" --batch-size 32 --lr "${SR_SHEEP_LR:-1e-3}" \
     --init-weights ai-pipeline/export/embedder/mfn_cattle_face_best.pt
 fi
 
@@ -148,7 +152,7 @@ else
 fi
 backup_to_drive "checkpoints" ai-pipeline/export/embedder/mfn_sheep_face_best.pt ai-pipeline/export/embedder/mfn_sheep_face_int8.tflite
 
-# 3d. Goat Face (ROI-cropped, Sheep -> Goat transfer learning, HorizontalFlip=True)
+# 3d. Goat Face (ROI-cropped, Sheep -> Goat transfer learning, ID-balanced, HorizontalFlip=True)
 if [[ "${RESUME_EXISTING:-0}" == "1" ]] && [[ -f "ai-pipeline/export/embedder/mfn_goat_face_best.pt" ]]; then
   echo "Skipping goat_face train (existing mfn_goat_face_best.pt found)"
 else
@@ -156,7 +160,11 @@ else
     --species goat_face \
     --manifest ai-pipeline/data/splits/goat_face_cropped_manifest.csv \
     --out-dir ai-pipeline/export/embedder \
-    --epochs 45 --batch-size 32 --lr 7e-4 \
+    --backbone "${SR_BACKBONE:-mobilenet_v2}" \
+    --margin "${SR_MARGIN:-0.35}" \
+    --scale "${SR_SCALE:-32.0}" \
+    --backbone-lr-mult "${SR_BACKBONE_LR_MULT:-0.3}" \
+    --epochs "${SR_EPOCHS:-45}" --batch-size 32 --lr "${SR_GOAT_LR:-7e-4}" \
     --balance-ids \
     --init-weights ai-pipeline/export/embedder/mfn_sheep_face_best.pt
 fi
@@ -180,7 +188,7 @@ mkdir -p ai-pipeline/export/release
   --embedder-dir ai-pipeline/export/embedder \
   --splits-dir ai-pipeline/data/splits \
   --out-dir ai-pipeline/export/release \
-  --target-far 0.02
+  --target-far "${TARGET_FAR:-0.025}"
 
 cp ai-pipeline/export/detector/yolox_nano_5cls_int8.tflite ai-pipeline/export/release/
 cp ai-pipeline/export/embedder/mfn_*_int8.tflite ai-pipeline/export/release/

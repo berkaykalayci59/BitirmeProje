@@ -32,7 +32,7 @@ from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
 # datasets/preprocess.py modulunu ice aktar
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "datasets"))
 from preprocess import PreprocessSpec, apply_clahe_lab, load_rgb_image  # noqa: E402
-from model import CurricularFaceHead, MobileFaceNet  # noqa: E402
+from model import CurricularFaceHead, build_embedder  # noqa: E402
 
 
 FLIP_ALLOWED = {
@@ -77,13 +77,32 @@ class BiometricROIDataset(Dataset):
             beta = random.uniform(-15.0, 15.0)
             img = np.clip(img.astype(np.float32) * alpha + beta, 0, 255).astype(np.uint8)
 
-        # Hafif aci/olcek degisimi (+-8 derece)
-        if random.random() < 0.5:
+        # Hafif aci/olcek degisimi (+-10 derece)
+        if random.random() < 0.6:
             h, w = img.shape[:2]
-            angle = random.uniform(-8.0, 8.0)
-            scale = random.uniform(0.92, 1.04)
+            angle = random.uniform(-10.0, 10.0)
+            scale = random.uniform(0.90, 1.08)
             mat = cv2.getRotationMatrix2D((w / 2.0, h / 2.0), angle, scale)
             img = cv2.warpAffine(img, mat, (w, h), borderMode=cv2.BORDER_REFLECT_101)
+
+        # Hafif random crop (el/ip/arka plan ezberini azaltmak icin)
+        if random.random() < 0.4:
+            h, w = img.shape[:2]
+            keep = random.uniform(0.84, 0.98)
+            ch, cw = max(1, int(round(h * keep))), max(1, int(round(w * keep)))
+            y0 = random.randint(0, max(0, h - ch))
+            x0 = random.randint(0, max(0, w - cw))
+            img = img[y0 : y0 + ch, x0 : x0 + cw]
+
+        # Hafif random erasing (kucuk parca kapatarak dayaniklilik artirma)
+        if random.random() < 0.25:
+            h, w = img.shape[:2]
+            eh = max(4, int(round(h * random.uniform(0.10, 0.22))))
+            ew = max(4, int(round(w * random.uniform(0.10, 0.22))))
+            ey = random.randint(0, max(0, h - eh))
+            ex = random.randint(0, max(0, w - ew))
+            img = img.copy()
+            img[ey : ey + eh, ex : ex + ew] = 114
         return img
 
     def __getitem__(self, idx: int):
@@ -105,7 +124,7 @@ class BiometricROIDataset(Dataset):
 
 @torch.no_grad()
 def evaluate_open_set(
-    model: MobileFaceNet,
+    model: nn.Module,
     loader: DataLoader,
     device: torch.device,
 ) -> dict[str, float]:
@@ -190,6 +209,12 @@ def main() -> None:
     parser.add_argument("--epochs", type=int, default=40)
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--lr", type=float, default=1e-3)
+    parser.add_argument("--backbone", default="mobilefacenet", choices=["mobilefacenet", "mobilenet_v2"])
+    parser.add_argument("--no-pretrained", action="store_true")
+    parser.add_argument("--dropout", type=float, default=0.2)
+    parser.add_argument("--margin", type=float, default=0.5)
+    parser.add_argument("--scale", type=float, default=64.0)
+    parser.add_argument("--backbone-lr-mult", type=float, default=1.0)
     parser.add_argument("--init-weights", type=Path, default=None)
     parser.add_argument(
         "--balance-ids",
@@ -256,21 +281,39 @@ def main() -> None:
     )
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model = MobileFaceNet(512).to(device)
+    model = build_embedder(
+        backbone=args.backbone,
+        embedding_dim=512,
+        pretrained=not args.no_pretrained,
+        dropout=args.dropout,
+    ).to(device)
+    print(f"Embedder backbone: {args.backbone} | params: {sum(p.numel() for p in model.parameters()):,}")
     if args.init_weights and args.init_weights.exists():
         state = torch.load(args.init_weights, map_location=device, weights_only=True)
-        model.load_state_dict(state["model"] if "model" in state else state, strict=False)
-        print("Transfer ogrenmesi baslatildi:", args.init_weights)
+        init_backbone = state.get("backbone", "mobilefacenet") if isinstance(state, dict) else "mobilefacenet"
+        if init_backbone == args.backbone:
+            model.load_state_dict(state["model"] if "model" in state else state, strict=False)
+            print("Transfer ogrenmesi baslatildi:", args.init_weights)
+        else:
+            print(f"Skipping init_weights (backbone mismatch: {init_backbone} != {args.backbone})")
 
-    head = CurricularFaceHead(512, len(train_ids)).to(device)
+    head = CurricularFaceHead(512, len(train_ids), margin=args.margin, scale=args.scale).to(device)
+    head_params = list(model.head.parameters()) if hasattr(model, "head") else []
+    head_param_ids = {id(p) for p in head_params}
+    backbone_params = [p for p in model.parameters() if id(p) not in head_param_ids]
     optimizer = torch.optim.AdamW(
-        list(model.parameters()) + list(head.parameters()), lr=args.lr, weight_decay=1e-4
+        [
+            {"params": backbone_params, "lr": args.lr * args.backbone_lr_mult},
+            {"params": head_params + list(head.parameters()), "lr": args.lr},
+        ],
+        weight_decay=5e-4,
     )
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, args.epochs))
     criterion = nn.CrossEntropyLoss()
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     best_top1 = -1.0
+    best_trr = -1.0
     history = []
 
     for epoch in range(1, args.epochs + 1):
@@ -298,10 +341,19 @@ def main() -> None:
         history.append(row)
         print(json.dumps(row))
 
-        if val_metrics["top1_closed"] >= best_top1:
+        is_better = (val_metrics["top1_closed"] > best_top1) or (
+            val_metrics["top1_closed"] == best_top1 and val_metrics["trr_at_tau"] > best_trr
+        )
+        if is_better:
             best_top1 = val_metrics["top1_closed"]
+            best_trr = val_metrics["trr_at_tau"]
             torch.save(
-                {"model": model.state_dict(), "species": args.species, "metrics": row},
+                {
+                    "model": model.state_dict(),
+                    "backbone": args.backbone,
+                    "species": args.species,
+                    "metrics": row,
+                },
                 args.out_dir / f"mfn_{args.species}_best.pt",
             )
         if args.max_steps > 0:

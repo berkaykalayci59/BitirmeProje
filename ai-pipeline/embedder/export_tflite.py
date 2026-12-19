@@ -23,7 +23,7 @@ from ai_edge_litert.interpreter import Interpreter
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "datasets"))
 from preprocess import PreprocessSpec, apply_clahe_lab, load_rgb_image  # noqa: E402
-from model import MobileFaceNet  # noqa: E402
+from model import build_embedder  # noqa: E402
 
 
 def build_calib_samples(manifest: Path, spec: PreprocessSpec, max_samples: int = 50) -> np.ndarray:
@@ -52,10 +52,12 @@ def main() -> None:
     args.out_dir.mkdir(parents=True, exist_ok=True)
     spec = PreprocessSpec.from_json()
 
-    model = MobileFaceNet(512)
     ckpt = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
+    backbone = ckpt.get("backbone", "mobilefacenet") if isinstance(ckpt, dict) else "mobilefacenet"
+    model = build_embedder(backbone=backbone, embedding_dim=512, pretrained=False, dropout=0.0)
     model.load_state_dict(ckpt["model"] if "model" in ckpt else ckpt)
     model.eval()
+    print(f"Exporting {args.species} | backbone={backbone} | params={sum(p.numel() for p in model.parameters()):,}")
 
     onnx_path = args.out_dir / f"mfn_{args.species}.onnx"
     dummy = torch.randn(1, 3, 112, 112)
