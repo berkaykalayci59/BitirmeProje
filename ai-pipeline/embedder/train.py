@@ -19,7 +19,7 @@ import json
 import os
 import random
 import sys
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 
 import cv2
@@ -27,7 +27,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
 
 # datasets/preprocess.py modulunu ice aktar
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "datasets"))
@@ -191,6 +191,11 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--init-weights", type=Path, default=None)
+    parser.add_argument(
+        "--balance-ids",
+        action="store_true",
+        help="Use 1/sqrt(count[animal_id]) WeightedRandomSampler to counter domain/ID imbalance (e.g. goat).",
+    )
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(
         "--num-workers",
@@ -219,13 +224,29 @@ def main() -> None:
 
     train_ds = BiometricROIDataset(train_rows, spec, args.species, is_train=True, id_to_idx=id_to_idx)
     val_ds = BiometricROIDataset(val_rows, spec, args.species, is_train=False)
-    train_loader = DataLoader(
-        train_ds,
-        batch_size=args.batch_size,
-        shuffle=True,
-        num_workers=args.num_workers,
-        pin_memory=torch.cuda.is_available(),
-    )
+    if args.balance_ids:
+        id_counts = Counter(r["animal_id"] for r in train_rows)
+        sample_weights = [1.0 / (float(id_counts[r["animal_id"]]) ** 0.5) for r in train_rows]
+        sampler = WeightedRandomSampler(sample_weights, num_samples=len(train_rows), replacement=True)
+        print(
+            f"ID-balanced sampling enabled: {len(id_counts)} IDs "
+            f"(min={min(id_counts.values())}, max={max(id_counts.values())} imgs/ID)"
+        )
+        train_loader = DataLoader(
+            train_ds,
+            batch_size=args.batch_size,
+            sampler=sampler,
+            num_workers=args.num_workers,
+            pin_memory=torch.cuda.is_available(),
+        )
+    else:
+        train_loader = DataLoader(
+            train_ds,
+            batch_size=args.batch_size,
+            shuffle=True,
+            num_workers=args.num_workers,
+            pin_memory=torch.cuda.is_available(),
+        )
     val_loader = DataLoader(
         val_ds,
         batch_size=args.batch_size,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -139,6 +140,13 @@ def main() -> int:
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--input-size", type=int, default=416)
+    parser.add_argument("--init-weights", type=Path, default=None, help="Optional checkpoint path for fine-tuning.")
+    parser.add_argument(
+        "--num-workers",
+        type=int,
+        default=(0 if os.name == "nt" else 2),
+        help="DataLoader worker count (Linux/Colab default 2 speeds up training).",
+    )
     parser.add_argument("--no-oversample", action="store_true")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--max-steps", type=int, default=0, help="Smoke-test cap per epoch.")
@@ -153,13 +161,15 @@ def main() -> int:
     train_ds = YOLODetectionDataset(args.data_dir, split="train", input_size=args.input_size, augment=True, seed=args.seed)
     val_ds = YOLODetectionDataset(args.data_dir, split="val", input_size=args.input_size, augment=False, seed=args.seed)
 
+    pin_mem = torch.cuda.is_available()
     if args.no_oversample:
         train_loader = DataLoader(
             train_ds,
             batch_size=args.batch_size,
             shuffle=True,
             collate_fn=yolo_collate_fn,
-            num_workers=0,
+            num_workers=args.num_workers,
+            pin_memory=pin_mem,
         )
     else:
         weights = train_ds.compute_sample_weights(power=0.5, max_weight=5.0)
@@ -169,7 +179,8 @@ def main() -> int:
             batch_size=args.batch_size,
             sampler=sampler,
             collate_fn=yolo_collate_fn,
-            num_workers=0,
+            num_workers=args.num_workers,
+            pin_memory=pin_mem,
         )
 
     val_loader = DataLoader(
@@ -177,10 +188,15 @@ def main() -> int:
         batch_size=args.batch_size,
         shuffle=False,
         collate_fn=yolo_collate_fn,
-        num_workers=0,
+        num_workers=args.num_workers,
+        pin_memory=pin_mem,
     )
 
     model = YOLOXNano(num_classes=len(UNIFIED_CLASSES), input_size=args.input_size).to(device)
+    if args.init_weights and args.init_weights.exists():
+        state = torch.load(args.init_weights, map_location=device, weights_only=True)
+        model.load_state_dict(state["model_state"] if "model_state" in state else state)
+        print(f"Loaded init weights for fine-tuning: {args.init_weights}")
     criterion = YOLOXLoss(num_classes=len(UNIFIED_CLASSES), input_size=args.input_size)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=5e-4)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(args.epochs, 1), eta_min=1e-5)

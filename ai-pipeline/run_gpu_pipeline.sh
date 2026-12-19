@@ -19,19 +19,42 @@ backup_to_drive() {
   fi
 }
 
+if [[ "${RUN_OWLV2_PSEUDO:-0}" == "1" ]]; then
+  echo "=== [Stage 0/4] Teacher-Student OWLv2 Pseudo-Labeling (TRAIN split only) ==="
+  PSEUDO_ZIP_ARGS=()
+  if [[ -n "$BACKUP_DIR" ]]; then
+    mkdir -p "$BACKUP_DIR/pseudo_labels"
+    PSEUDO_ZIP_ARGS=(--backup-zip "$BACKUP_DIR/pseudo_labels/pseudo_mendeley_owlv2.zip")
+  fi
+  "$PY" ai-pipeline/detector/pseudo_label_owlv2.py \
+    --yolo-dir ai-pipeline/data/processed/yolo_5cls \
+    --out-dir ai-pipeline/export/pseudo_labels \
+    --score-thresh "${OWLV2_SCORE_THRESH:-0.12}" \
+    "${PSEUDO_ZIP_ARGS[@]}"
+  backup_to_drive "pseudo_labels" ai-pipeline/export/pseudo_labels/pseudo_label_report.json ai-pipeline/export/pseudo_labels/pseudo_label_check.jpg
+fi
+
+DETECTOR_RETRAINED=0
 echo "=== [Stage 1/4] YOLOX-Nano 5-Class Training + INT8 Export ==="
 if [[ "${SKIP_DETECTOR_TRAIN:-0}" != "1" ]] || [[ ! -f "ai-pipeline/export/detector/yolox_nano_5cls_best.pt" ]]; then
+  DET_INIT_ARGS=()
+  if [[ -n "${DETECTOR_INIT_WEIGHTS:-}" ]] && [[ -f "${DETECTOR_INIT_WEIGHTS}" ]]; then
+    DET_INIT_ARGS=(--init-weights "${DETECTOR_INIT_WEIGHTS}")
+    echo "Fine-tuning YOLOX-Nano from: ${DETECTOR_INIT_WEIGHTS}"
+  fi
   "$PY" ai-pipeline/detector/train.py \
     --data-dir ai-pipeline/data/processed/yolo_5cls \
     --out-dir ai-pipeline/export/detector \
-    --epochs 60 \
-    --batch-size 16 \
-    --lr 1e-3
+    --epochs "${DETECTOR_EPOCHS:-60}" \
+    --batch-size "${DETECTOR_BATCH_SIZE:-16}" \
+    --lr "${DETECTOR_LR:-1e-3}" \
+    "${DET_INIT_ARGS[@]}"
+  DETECTOR_RETRAINED=1
 else
   echo "Skipping detector/train.py (using existing yolox_nano_5cls_best.pt)"
 fi
 
-if [[ "${RESUME_EXISTING:-0}" == "1" ]] && [[ -f "ai-pipeline/export/detector/yolox_nano_5cls_int8.tflite" ]]; then
+if [[ "$DETECTOR_RETRAINED" == "0" ]] && [[ "${RESUME_EXISTING:-0}" == "1" ]] && [[ -f "ai-pipeline/export/detector/yolox_nano_5cls_int8.tflite" ]]; then
   echo "Skipping detector/export_tflite.py (existing yolox_nano_5cls_int8.tflite found)"
 else
   "$PY" ai-pipeline/detector/export_tflite.py \
@@ -43,7 +66,7 @@ fi
 backup_to_drive "checkpoints" ai-pipeline/export/detector/yolox_nano_5cls_best.pt ai-pipeline/export/detector/yolox_nano_5cls_last.pt ai-pipeline/export/detector/yolox_nano_5cls_int8.tflite
 
 echo "=== [Stage 2/4] Cropping Sheep & Goat Face ROIs (YOLOX-Nano + Quality Gate) ==="
-if [[ "${RESUME_EXISTING:-0}" == "1" ]] && [[ -f "ai-pipeline/data/splits/sheep_face_cropped_manifest.csv" ]] && [[ -f "ai-pipeline/data/splits/goat_face_cropped_manifest.csv" ]]; then
+if [[ "$DETECTOR_RETRAINED" == "0" ]] && [[ "${RESUME_EXISTING:-0}" == "1" ]] && [[ -f "ai-pipeline/data/splits/sheep_face_cropped_manifest.csv" ]] && [[ -f "ai-pipeline/data/splits/goat_face_cropped_manifest.csv" ]]; then
   echo "Skipping crop_small_ruminants.py (cropped manifests already exist)"
 else
   "$PY" ai-pipeline/detector/crop_small_ruminants.py \
@@ -134,6 +157,7 @@ else
     --manifest ai-pipeline/data/splits/goat_face_cropped_manifest.csv \
     --out-dir ai-pipeline/export/embedder \
     --epochs 45 --batch-size 32 --lr 7e-4 \
+    --balance-ids \
     --init-weights ai-pipeline/export/embedder/mfn_sheep_face_best.pt
 fi
 
