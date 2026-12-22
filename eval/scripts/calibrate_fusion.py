@@ -139,20 +139,170 @@ def calibrate_single_modality(
     return round(best_tau, 4)
 
 
+def compute_roc_eer(genuine: np.ndarray, impostor: np.ndarray) -> Dict[str, float]:
+    """Compute ROC AUC, Equal Error Rate (EER), and threshold at EER (no sklearn needed)."""
+    if len(genuine) == 0 or len(impostor) == 0:
+        return {"AUC": 0.0, "EER": 1.0, "tau_at_eer": 0.5}
+
+    # Exact rank-based Mann-Whitney U for ROC AUC
+    scores = np.concatenate([genuine, impostor]).astype(np.float64)
+    labels = np.concatenate([np.ones(len(genuine), dtype=np.int32), np.zeros(len(impostor), dtype=np.int32)])
+    order = np.argsort(scores, kind="mergesort")
+    sorted_scores = scores[order]
+    # Average ranks for ties
+    n = len(scores)
+    ranks = np.empty(n, dtype=np.float64)
+    i = 0
+    while i < n:
+        j = i
+        while j + 1 < n and sorted_scores[j + 1] == sorted_scores[i]:
+            j += 1
+        avg_rank = 0.5 * (i + j) + 1.0
+        ranks[i : j + 1] = avg_rank
+        i = j + 1
+    pos_rank_sum = float(np.sum(ranks[labels[order] == 1]))
+    n_pos = float(len(genuine))
+    n_neg = float(len(impostor))
+    auc = (pos_rank_sum - n_pos * (n_pos + 1.0) * 0.5) / max(n_pos * n_neg, 1.0)
+
+    # Sweep thresholds for EER (where FAR ~= FRR)
+    best_diff = 1e9
+    eer = 1.0
+    tau_eer = 0.5
+    for tau in np.linspace(-0.2, 1.0, 241):
+        far = float(np.mean(impostor >= tau))
+        frr = float(np.mean(genuine < tau))
+        diff = abs(far - frr)
+        if diff < best_diff:
+            best_diff = diff
+            eer = 0.5 * (far + frr)
+            tau_eer = float(tau)
+    return {
+        "AUC": round(float(auc), 4),
+        "EER": round(float(eer), 4),
+        "tau_at_eer": round(tau_eer, 4),
+    }
+
+
+def _aggregate_multiframe(
+    items: List[Tuple[str, str, np.ndarray]],
+    chunk_size: int = 3,
+) -> List[Tuple[str, str, np.ndarray]]:
+    """Simulate holding the camera steady: average chunks of k embeddings per animal and L2-normalize."""
+    by_id: Dict[str, List[Tuple[str, np.ndarray]]] = defaultdict(list)
+    for aid, stem, vec in items:
+        by_id[aid].append((stem, vec))
+
+    out: List[Tuple[str, str, np.ndarray]] = []
+    for aid in sorted(by_id.keys()):
+        entries = sorted(by_id[aid], key=lambda x: x[0])
+        if len(entries) < chunk_size:
+            mean_v = np.mean(np.stack([v for _, v in entries], axis=0), axis=0)
+            mean_v = mean_v / max(float(np.linalg.norm(mean_v)), 1e-12)
+            out.append((aid, f"{aid}_mf_0", mean_v))
+            continue
+        for c_idx, start in enumerate(range(0, len(entries) - (len(entries) % chunk_size), chunk_size)):
+            chunk = entries[start : start + chunk_size]
+            mean_v = np.mean(np.stack([v for _, v in chunk], axis=0), axis=0)
+            mean_v = mean_v / max(float(np.linalg.norm(mean_v)), 1e-12)
+            out.append((aid, f"{aid}_mf_{c_idx}", mean_v))
+    return out
+
+
+def _domain_of_id(animal_id: str) -> str:
+    parts = animal_id.split("_")
+    return "_".join(parts[:2]) if len(parts) >= 2 else animal_id
+
+
 def evaluate_single_with_tau(
     data: Dict[str, List[Tuple[str, str, np.ndarray]]],
     tau: float,
-) -> Dict[str, float]:
+    include_diagnostics: bool = True,
+) -> Dict[str, object]:
     gal_ids, gal_mat = compute_centroids(data["gallery"])
-    k_sims, k_preds, k_trues = [], [], []
+    id_to_idx = {aid: i for i, aid in enumerate(gal_ids)}
+
+    k_sims, k_preds, k_trues, k_true_sims = [], [], [], []
+    per_id_raw: Dict[str, List[int]] = defaultdict(list)
+    per_id_open: Dict[str, List[int]] = defaultdict(list)
+    per_dom_raw: Dict[str, List[int]] = defaultdict(list)
+    per_dom_open: Dict[str, List[int]] = defaultdict(list)
+    per_dom_ids: Dict[str, set] = defaultdict(set)
+
     for aid, _, vec in data["probe_known"]:
         sims = gal_mat @ vec
         best_i = int(np.argmax(sims))
-        k_sims.append(float(sims[best_i]))
-        k_preds.append(gal_ids[best_i])
+        pred_id = gal_ids[best_i]
+        best_s = float(sims[best_i])
+        k_sims.append(best_s)
+        k_preds.append(pred_id)
         k_trues.append(aid)
-    u_sims = [float(np.max(gal_mat @ vec)) for _, _, vec in data["probe_unknown"]]
-    return eval_scores(np.array(k_sims), k_preds, k_trues, np.array(u_sims), tau)
+        if aid in id_to_idx:
+            k_true_sims.append(float(sims[id_to_idx[aid]]))
+
+        ok_raw = 1 if pred_id == aid else 0
+        ok_open = 1 if (pred_id == aid and best_s >= tau) else 0
+        per_id_raw[aid].append(ok_raw)
+        per_id_open[aid].append(ok_open)
+        dom = _domain_of_id(aid)
+        per_dom_raw[dom].append(ok_raw)
+        per_dom_open[dom].append(ok_open)
+        per_dom_ids[dom].add(aid)
+
+    u_sims = []
+    u_by_id: Dict[str, List[float]] = defaultdict(list)
+    for aid, _, vec in data["probe_unknown"]:
+        s = float(np.max(gal_mat @ vec))
+        u_sims.append(s)
+        u_by_id[aid].append(s)
+
+    base: Dict[str, object] = eval_scores(np.array(k_sims), k_preds, k_trues, np.array(u_sims), tau)
+    if not include_diagnostics:
+        return base
+
+    # Macro (equal weight per animal ID)
+    macro_raw = float(np.mean([np.mean(v) for v in per_id_raw.values()])) if per_id_raw else 0.0
+    macro_open = float(np.mean([np.mean(v) for v in per_id_open.values()])) if per_id_open else 0.0
+    base["macro_raw_top1"] = round(macro_raw, 4)
+    base["macro_open_top1"] = round(macro_open, 4)
+    base["n_known_ids"] = len(per_id_raw)
+    base["n_unknown_ids"] = len(u_by_id)
+
+    # Unknown-ID level FAR (exposes correlated multi-frame clusters)
+    if u_by_id:
+        any_fa = sum(1 for vs in u_by_id.values() if any(s >= tau for s in vs)) / len(u_by_id)
+        maj_fa = sum(1 for vs in u_by_id.values() if np.mean([s >= tau for s in vs]) >= 0.5) / len(u_by_id)
+        base["unknown_id_any_FAR"] = round(float(any_fa), 4)
+        base["unknown_id_maj_FAR"] = round(float(maj_fa), 4)
+
+    # Genuine vs Impostor ROC/EER
+    base["roc"] = compute_roc_eer(np.array(k_true_sims, dtype=np.float32), np.array(u_sims, dtype=np.float32))
+
+    # Domain breakdown (only emit if >1 domain exists, e.g. billah_goat vs mendeley_goat)
+    if len(per_dom_raw) > 1:
+        base["domain_breakdown"] = {
+            dom: {
+                "n_ids": len(per_dom_ids[dom]),
+                "n_known": len(per_dom_raw[dom]),
+                "raw_top1": round(float(np.mean(per_dom_raw[dom])), 4),
+                "open_top1": round(float(np.mean(per_dom_open[dom])), 4),
+            }
+            for dom in sorted(per_dom_raw.keys())
+        }
+    return base
+
+
+def evaluate_multiframe_with_tau(
+    data: Dict[str, List[Tuple[str, str, np.ndarray]]],
+    tau: float,
+    chunk_size: int = 3,
+) -> Dict[str, object]:
+    mf_data = {
+        "gallery": data["gallery"],
+        "probe_known": _aggregate_multiframe(data["probe_known"], chunk_size=chunk_size),
+        "probe_unknown": _aggregate_multiframe(data["probe_unknown"], chunk_size=chunk_size),
+    }
+    return evaluate_single_with_tau(mf_data, tau, include_diagnostics=True)
 
 
 def pair_cattle_modalities(
@@ -255,8 +405,9 @@ def main() -> int:
         tau = calibrate_single_modality(val_emb, target_far=args.target_far)
         val_m = evaluate_single_with_tau(val_emb, tau)
         test_m = evaluate_single_with_tau(test_emb, tau)
+        test_mf3 = evaluate_multiframe_with_tau(test_emb, tau, chunk_size=3)
         thresholds[sp] = tau
-        eval_report[sp] = {"val": val_m, "test": test_m}
+        eval_report[sp] = {"val": val_m, "test": test_m, "test_multiframe_3": test_mf3}
         embedder_meta[sp] = {
             "filename": tflite_path.name,
             "input_shape": [1, 112, 112, 3],
@@ -266,7 +417,14 @@ def main() -> int:
             "size_mb": round(tflite_path.stat().st_size / (1024 * 1024), 3),
             "version": "v1.0.0",
         }
-        print(f"[{sp}] tau={tau:.4f} | TEST open_top1={test_m['open_top1']:.4f} raw_top1={test_m['raw_top1']:.4f} FAR={test_m['FAR']:.4f} TRR={test_m['TRR']:.4f}")
+        print(
+            f"[{sp}] tau={tau:.4f} | TEST open={test_m['open_top1']:.4f} raw={test_m['raw_top1']:.4f} "
+            f"macro_raw={test_m['macro_raw_top1']:.4f} FAR={test_m['FAR']:.4f} TRR={test_m['TRR']:.4f} "
+            f"AUC={test_m['roc']['AUC']:.4f} EER={test_m['roc']['EER']:.4f} | "
+            f"MF3 raw={test_mf3['raw_top1']:.4f} open={test_mf3['open_top1']:.4f} FAR={test_mf3['FAR']:.4f}"
+        )
+        if "domain_breakdown" in test_m:
+            print(f"  [{sp} domains] {test_m['domain_breakdown']}")
 
     # Cattle Muzzle + Face Hybrid Fusion calibration
     best_w_muzzle = 0.70
