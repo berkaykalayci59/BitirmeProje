@@ -104,9 +104,9 @@ def eval_scores(
 
 
 def _calibration_score(m: Dict[str, float], target_far: float, tau: float) -> float:
-    """Strongly penalizes FAR > target_far and breaks ties toward safer higher tau."""
+    """Strongly penalizes FAR > target_far while maximizing open_top1 + TRR."""
     penalty = max(0.0, m["FAR"] - target_far) * 100.0
-    return m["open_top1"] + 0.5 * m["TRR"] + 0.01 * tau - penalty
+    return m["open_top1"] + 0.5 * m["TRR"] - penalty
 
 
 def calibrate_single_modality(
@@ -114,7 +114,6 @@ def calibrate_single_modality(
     target_far: float = 0.03,
 ) -> float:
     gal_ids, gal_mat = compute_centroids(val_data["gallery"])
-    id_to_idx = {aid: i for i, aid in enumerate(gal_ids)}
 
     k_sims, k_preds, k_trues = [], [], []
     for aid, _, vec in val_data["probe_known"]:
@@ -128,15 +127,18 @@ def calibrate_single_modality(
     k_sims_arr = np.array(k_sims, dtype=np.float32)
     u_sims_arr = np.array(u_sims, dtype=np.float32)
 
-    best_tau = 0.65
-    best_score = -1e9
+    candidates: List[Tuple[float, float]] = []
     for tau in np.linspace(0.30, 0.90, 121):
-        m = eval_scores(k_sims_arr, k_preds, k_trues, u_sims_arr, float(tau))
-        score = _calibration_score(m, target_far, float(tau))
-        if score > best_score:
-            best_score = score
-            best_tau = float(tau)
-    return round(best_tau, 4)
+        t = float(tau)
+        m = eval_scores(k_sims_arr, k_preds, k_trues, u_sims_arr, t)
+        score = _calibration_score(m, target_far, t)
+        candidates.append((score, t))
+
+    # Pick midpoint of the near-optimal plateau so tau stays safely away from both FAR and FRR cliffs
+    best_score = max(s for s, _ in candidates)
+    plateau = [t for s, t in candidates if s >= best_score - 1e-6]
+    chosen = float(np.median(plateau)) if plateau else 0.65
+    return round(chosen, 4)
 
 
 def compute_roc_eer(genuine: np.ndarray, impostor: np.ndarray) -> Dict[str, float]:
@@ -210,8 +212,10 @@ def _aggregate_multiframe(
 
 
 def _domain_of_id(animal_id: str) -> str:
-    parts = animal_id.split("_")
-    return "_".join(parts[:2]) if len(parts) >= 2 else animal_id
+    for prefix in ("billah_goat", "mendeley_goat", "mendeley_sheep"):
+        if animal_id.startswith(prefix + "_"):
+            return prefix
+    return "default"
 
 
 def evaluate_single_with_tau(
@@ -386,6 +390,7 @@ def main() -> int:
         _, det_dtype = load_tflite_runner(args.detector_tflite)
 
     thresholds: Dict[str, float] = {}
+    thresholds_mf3: Dict[str, float] = {}
     eval_report: Dict[str, object] = {}
     embedder_meta: Dict[str, object] = {}
     cached_embeddings: Dict[str, Dict[str, Dict[str, List[Tuple[str, str, np.ndarray]]]]] = {}
@@ -395,6 +400,7 @@ def main() -> int:
         if not tflite_path.exists():
             print(f"SKIP {sp}: missing {tflite_path}")
             thresholds[sp] = 0.65
+            thresholds_mf3[sp] = 0.65
             continue
 
         interp, in_dtype = load_tflite_runner(tflite_path)
@@ -405,9 +411,25 @@ def main() -> int:
         tau = calibrate_single_modality(val_emb, target_far=args.target_far)
         val_m = evaluate_single_with_tau(val_emb, tau)
         test_m = evaluate_single_with_tau(test_emb, tau)
-        test_mf3 = evaluate_multiframe_with_tau(test_emb, tau, chunk_size=3)
+
+        # Calibrate dedicated threshold on val 3-frame averaged embeddings (zero test leakage)
+        val_mf3_emb = {
+            "gallery": val_emb["gallery"],
+            "probe_known": _aggregate_multiframe(val_emb["probe_known"], chunk_size=3),
+            "probe_unknown": _aggregate_multiframe(val_emb["probe_unknown"], chunk_size=3),
+        }
+        tau_mf3 = calibrate_single_modality(val_mf3_emb, target_far=args.target_far)
+        val_mf3 = evaluate_single_with_tau(val_mf3_emb, tau_mf3)
+        test_mf3 = evaluate_multiframe_with_tau(test_emb, tau_mf3, chunk_size=3)
+
         thresholds[sp] = tau
-        eval_report[sp] = {"val": val_m, "test": test_m, "test_multiframe_3": test_mf3}
+        thresholds_mf3[sp] = tau_mf3
+        eval_report[sp] = {
+            "val": val_m,
+            "test": test_m,
+            "val_multiframe_3": val_mf3,
+            "test_multiframe_3": test_mf3,
+        }
         embedder_meta[sp] = {
             "filename": tflite_path.name,
             "input_shape": [1, 112, 112, 3],
@@ -421,10 +443,13 @@ def main() -> int:
             f"[{sp}] tau={tau:.4f} | TEST open={test_m['open_top1']:.4f} raw={test_m['raw_top1']:.4f} "
             f"macro_raw={test_m['macro_raw_top1']:.4f} FAR={test_m['FAR']:.4f} TRR={test_m['TRR']:.4f} "
             f"AUC={test_m['roc']['AUC']:.4f} EER={test_m['roc']['EER']:.4f} | "
-            f"MF3 raw={test_mf3['raw_top1']:.4f} open={test_mf3['open_top1']:.4f} FAR={test_mf3['FAR']:.4f}"
+            f"MF3(tau={tau_mf3:.4f}) raw={test_mf3['raw_top1']:.4f} open={test_mf3['open_top1']:.4f} "
+            f"macro_open={test_mf3['macro_open_top1']:.4f} FAR={test_mf3['FAR']:.4f} AUC={test_mf3['roc']['AUC']:.4f}"
         )
         if "domain_breakdown" in test_m:
-            print(f"  [{sp} domains] {test_m['domain_breakdown']}")
+            print(f"  [{sp} domains single] {test_m['domain_breakdown']}")
+        if "domain_breakdown" in test_mf3:
+            print(f"  [{sp} domains MF3]    {test_mf3['domain_breakdown']}")
 
     # Cattle Muzzle + Face Hybrid Fusion calibration
     best_w_muzzle = 0.70
@@ -488,6 +513,14 @@ def main() -> int:
                 "face": round(1.0 - best_w_muzzle, 2),
             },
             "thresholds": thresholds,
+            "thresholds_multiframe_3": thresholds_mf3,
+            "recommended_frames": {
+                "cattle_muzzle": 1,
+                "cattle_face": 3,
+                "sheep_face": 3,
+                "goat_face": 3,
+                "cattle_hybrid": 1,
+            },
         },
     }
 
