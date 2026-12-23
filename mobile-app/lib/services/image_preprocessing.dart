@@ -1,7 +1,66 @@
 import 'dart:math' as math;
 import 'dart:typed_data';
 
+import 'package:camera/camera.dart';
 import 'package:image/image.dart' as img;
+
+/// Canlı kamera akışı kare formatları.
+enum CameraFrameFormat { yuv420, bgra8888 }
+
+/// Isolate sınırından güvenle geçebilen ham kamera düzlemi verisi.
+class CameraPlaneData {
+  const CameraPlaneData({
+    required this.bytes,
+    required this.bytesPerRow,
+    this.bytesPerPixel,
+  });
+
+  final Uint8List bytes;
+  final int bytesPerRow;
+  final int? bytesPerPixel;
+}
+
+/// Isolate içinde ön işleme için ham kamera karesi (`CameraImage` kopyası).
+class RawCameraFrame {
+  const RawCameraFrame({
+    required this.format,
+    required this.width,
+    required this.height,
+    required this.planes,
+    this.rotationDegrees = 0,
+  });
+
+  final CameraFrameFormat format;
+  final int width;
+  final int height;
+  final List<CameraPlaneData> planes;
+  final int rotationDegrees;
+
+  /// `camera` eklentisinden gelen canlı `CameraImage` karesini Isolate'e
+  /// gönderilebilir `RawCameraFrame` nesnesine dönüştürür.
+  factory RawCameraFrame.fromCameraImage(
+    CameraImage image, {
+    int rotationDegrees = 0,
+  }) {
+    final fmt = image.format.group == ImageFormatGroup.bgra8888
+        ? CameraFrameFormat.bgra8888
+        : CameraFrameFormat.yuv420;
+    return RawCameraFrame(
+      format: fmt,
+      width: image.width,
+      height: image.height,
+      rotationDegrees: rotationDegrees,
+      planes: [
+        for (final p in image.planes)
+          CameraPlaneData(
+            bytes: Uint8List.fromList(p.bytes),
+            bytesPerRow: p.bytesPerRow,
+            bytesPerPixel: p.bytesPerPixel,
+          ),
+      ],
+    );
+  }
+}
 
 /// Görsel kalite kapısı sonucu (kayıt ve sorgu öncesi netlik/boyut kontrolü).
 class QualityCheckResult {
@@ -44,6 +103,79 @@ class LetterboxResult {
 /// Ortak sözleşme (`docs/preprocessing_spec.json` & `ai-pipeline/datasets/preprocess.py`)
 /// ile birebir uyumlu saf Dart görüntü ön-işleme yardımcıları.
 class ImagePreprocessor {
+  /// Ham kamera karesini (`YUV420` veya `BGRA8888`) RGB `img.Image`'e dönüştürür
+  /// ve gerekiyorsa sensör açısına göre (90/180/270) döndürür.
+  static img.Image cameraFrameToRgb(RawCameraFrame frame) {
+    final base = switch (frame.format) {
+      CameraFrameFormat.yuv420 => yuv420ToRgb(frame),
+      CameraFrameFormat.bgra8888 => bgra8888ToRgb(frame),
+    };
+    final angle = ((frame.rotationDegrees % 360) + 360) % 360;
+    if (angle == 90 || angle == 180 || angle == 270) {
+      return img.copyRotate(base, angle: angle);
+    }
+    return base;
+  }
+
+  /// Android `YUV_420_888` (3 düzlem: Y, U, V) karesini BT.601 ile RGB'ye çevirir.
+  static img.Image yuv420ToRgb(RawCameraFrame frame) {
+    if (frame.planes.length < 3) {
+      throw ArgumentError('YUV420 karesi en az 3 düzlem içermelidir.');
+    }
+    final w = frame.width;
+    final h = frame.height;
+    final yPlane = frame.planes[0];
+    final uPlane = frame.planes[1];
+    final vPlane = frame.planes[2];
+    final uvPixelStride = uPlane.bytesPerPixel ?? 1;
+    final vPixelStride = vPlane.bytesPerPixel ?? uvPixelStride;
+
+    final out = img.Image(width: w, height: h, numChannels: 3);
+    for (var y = 0; y < h; y++) {
+      final yRowOffset = y * yPlane.bytesPerRow;
+      final uvRow = y >> 1;
+      final uRowOffset = uvRow * uPlane.bytesPerRow;
+      final vRowOffset = uvRow * vPlane.bytesPerRow;
+
+      for (var x = 0; x < w; x++) {
+        final uvCol = x >> 1;
+        final yp = yPlane.bytes[yRowOffset + x];
+        final up = uPlane.bytes[uRowOffset + uvCol * uvPixelStride] - 128;
+        final vp = vPlane.bytes[vRowOffset + uvCol * vPixelStride] - 128;
+
+        final r = (yp + ((1436 * vp) >> 10)).clamp(0, 255);
+        final g = (yp - ((352 * up + 731 * vp) >> 10)).clamp(0, 255);
+        final b = (yp + ((1815 * up) >> 10)).clamp(0, 255);
+        out.setPixelRgb(x, y, r, g, b);
+      }
+    }
+    return out;
+  }
+
+  /// `BGRA8888` (tek düzlem) kamera karesini RGB'ye çevirir.
+  static img.Image bgra8888ToRgb(RawCameraFrame frame) {
+    if (frame.planes.isEmpty) {
+      throw ArgumentError('BGRA8888 karesi boş olamaz.');
+    }
+    final w = frame.width;
+    final h = frame.height;
+    final plane = frame.planes[0];
+    final bpp = plane.bytesPerPixel ?? 4;
+
+    final out = img.Image(width: w, height: h, numChannels: 3);
+    for (var y = 0; y < h; y++) {
+      final rowOffset = y * plane.bytesPerRow;
+      for (var x = 0; x < w; x++) {
+        final pxIdx = rowOffset + x * bpp;
+        final b = plane.bytes[pxIdx];
+        final g = plane.bytes[pxIdx + 1];
+        final r = plane.bytes[pxIdx + 2];
+        out.setPixelRgb(x, y, r, g, b);
+      }
+    }
+    return out;
+  }
+
   /// En-boy oranını bozmadan `targetWidth x targetHeight` boyuta `padValue` (114) ile pad'ler.
   static LetterboxResult letterboxRgb(
     img.Image src, {

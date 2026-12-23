@@ -60,10 +60,16 @@ class _KvkkConsentScreenState extends State<KvkkConsentScreen> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-            Icon(
-              Icons.verified_user_outlined,
-              size: 52,
-              color: theme.colorScheme.primary,
+            Center(
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(20),
+                child: Image.asset(
+                  'assets/images/app_logo.png',
+                  width: 88,
+                  height: 88,
+                  fit: BoxFit.cover,
+                ),
+              ),
             ),
             const SizedBox(height: 12),
             Text(

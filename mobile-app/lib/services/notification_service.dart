@@ -35,21 +35,26 @@ class NotificationService {
     await androidImpl?.requestNotificationsPermission();
   }
 
+  /// `useExactDateTime == false` iken seçilen günün 09:00'ına kurar;
+  /// `true` iken (ör. 1 dakikalık test hatırlatması) doğrudan verilen saat/dakikaya kurar.
   Future<void> scheduleReminder({
     required int id,
     required String title,
     required String body,
     required DateTime dueDate,
+    bool useExactDateTime = false,
   }) async {
     await init();
-    final scheduled = tz.TZDateTime(
-      tz.local,
-      dueDate.year,
-      dueDate.month,
-      dueDate.day,
-      9,
-      0,
-    );
+    final scheduled = useExactDateTime
+        ? tz.TZDateTime.from(dueDate, tz.local)
+        : tz.TZDateTime(
+            tz.local,
+            dueDate.year,
+            dueDate.month,
+            dueDate.day,
+            9,
+            0,
+          );
     if (scheduled.isBefore(tz.TZDateTime.now(tz.local))) return;
 
     const details = NotificationDetails(
@@ -71,6 +76,11 @@ class NotificationService {
       details,
       androidScheduleMode: AndroidScheduleMode.inexactAllowWhileIdle,
     );
+  }
+
+  Future<List<PendingNotificationRequest>> getPendingNotifications() async {
+    await init();
+    return _plugin.pendingNotificationRequests();
   }
 
   Future<void> cancelReminder(int id) async {

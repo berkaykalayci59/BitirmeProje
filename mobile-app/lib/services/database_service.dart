@@ -149,7 +149,12 @@ class DatabaseService {
       where: 'is_active = 1',
       orderBy: 'created_at DESC',
     );
-    final templateRows = await db.query('biometric_templates');
+    final templateRows = await db.rawQuery('''
+      SELECT bt.*
+      FROM biometric_templates bt
+      INNER JOIN animals a ON a.id = bt.animal_id
+      WHERE a.is_active = 1
+    ''');
 
     _cachedAnimals = animalRows.map(Animal.fromMap).toList();
     _cachedTemplates = templateRows.map(BiometricTemplate.fromMap).toList();
@@ -195,15 +200,104 @@ class DatabaseService {
     await refreshBiometricCache();
   }
 
-  Future<List<Animal>> getAnimals({AnimalSpecies? species}) async {
+  Future<List<Animal>> getAnimals({
+    AnimalSpecies? species,
+    bool? isActive = true,
+  }) async {
     final db = await database;
+    final whereClauses = <String>[];
+    final whereArgs = <Object?>[];
+
+    if (isActive != null) {
+      whereClauses.add('is_active = ?');
+      whereArgs.add(isActive ? 1 : 0);
+    }
+    if (species != null) {
+      whereClauses.add('species = ?');
+      whereArgs.add(species.dbValue);
+    }
+
     final rows = await db.query(
       'animals',
-      where: species == null ? 'is_active = 1' : 'is_active = 1 AND species = ?',
-      whereArgs: species == null ? null : [species.dbValue],
+      where: whereClauses.isEmpty ? null : whereClauses.join(' AND '),
+      whereArgs: whereArgs.isEmpty ? null : whereArgs,
       orderBy: 'created_at DESC',
     );
     return rows.map(Animal.fromMap).toList();
+  }
+
+  /// Hayvanı ölüm, satış, kesim gibi bir nedenle aktif sürüden düşer (`is_active = 0`).
+  /// Geçmiş sağlık kayıtları korunur; RAM önbelleğinden otomatik çıkarılır ve
+  /// iptal edilmesi gereken bildirim kimlikleri döndürülür.
+  Future<List<int>> deactivateAnimal({
+    required String animalId,
+    required String reason,
+    String? note,
+    DateTime? exitDate,
+  }) async {
+    final db = await database;
+    final now = DateTime.now();
+    final dateStr = (exitDate ?? now).toIso8601String().substring(0, 10);
+
+    final notifIds = <int>[];
+    await db.transaction((txn) async {
+      final animalRows = await txn.query(
+        'animals',
+        where: 'id = ?',
+        whereArgs: [animalId],
+        limit: 1,
+      );
+      if (animalRows.isEmpty) return;
+
+      final existingNotes = (animalRows.first['notes'] as String?)?.trim();
+      final detail = note?.trim();
+      final exitEntry = detail == null || detail.isEmpty
+          ? 'Kayıttan Düşüm ($reason • $dateStr)'
+          : 'Kayıttan Düşüm ($reason • $dateStr): $detail';
+      final updatedNotes = (existingNotes == null || existingNotes.isEmpty)
+          ? exitEntry
+          : '$existingNotes\n$exitEntry';
+
+      await txn.update(
+        'animals',
+        {
+          'is_active': 0,
+          'notes': updatedNotes,
+          'updated_at': now.toIso8601String(),
+        },
+        where: 'id = ?',
+        whereArgs: [animalId],
+      );
+
+      final logRows = await txn.query(
+        'health_logs',
+        columns: ['notification_id'],
+        where: 'animal_id = ? AND notification_id IS NOT NULL',
+        whereArgs: [animalId],
+      );
+      for (final row in logRows) {
+        final nid = row['notification_id'] as int?;
+        if (nid != null) notifIds.add(nid);
+      }
+    });
+
+    await refreshBiometricCache();
+    return notifIds;
+  }
+
+  /// Yanlışlıkla kayıttan düşülen bir hayvanı tekrar aktif sürüye alır.
+  Future<void> reactivateAnimal(String animalId) async {
+    final db = await database;
+    await db.update(
+      'animals',
+      {
+        'is_active': 1,
+        'updated_at': DateTime.now().toIso8601String(),
+      },
+      where: 'id = ?',
+      whereArgs: [animalId],
+    );
+    await refreshBiometricCache();
   }
 
   Future<List<BiometricTemplate>> getTemplatesForAnimal(String animalId) async {
@@ -247,12 +341,18 @@ class DatabaseService {
   Future<List<HealthLog>> getUpcomingReminders() async {
     final db = await database;
     final todayIso = DateTime.now().toIso8601String().substring(0, 10);
-    final rows = await db.query(
-      'health_logs',
-      where: 'next_due_date IS NOT NULL AND next_due_date >= ?',
-      whereArgs: [todayIso],
-      orderBy: 'next_due_date ASC',
-      limit: 50,
+    final rows = await db.rawQuery(
+      '''
+      SELECT hl.*
+      FROM health_logs hl
+      INNER JOIN animals a ON a.id = hl.animal_id
+      WHERE a.is_active = 1
+        AND hl.next_due_date IS NOT NULL
+        AND hl.next_due_date >= ?
+      ORDER BY hl.next_due_date ASC
+      LIMIT 50
+      ''',
+      [todayIso],
     );
     return rows.map(HealthLog.fromMap).toList();
   }
@@ -282,7 +382,8 @@ class DatabaseService {
     };
   }
 
-  Future<({int animals, int templates, int healthLogs})> importAllDataFromJson(
+  Future<({int animals, int templates, int healthLogs, int consents})>
+  importAllDataFromJson(
     Map<String, dynamic> data, {
     bool replaceExisting = false,
   }) async {
@@ -293,12 +394,17 @@ class DatabaseService {
         .cast<Map<String, dynamic>>();
     final healthLogs = ((data['health_logs'] as List?) ?? const [])
         .cast<Map<String, dynamic>>();
+    final consents = ((data['kvkk_consent'] as List?) ?? const [])
+        .cast<Map<String, dynamic>>();
 
     await db.transaction((txn) async {
       if (replaceExisting) {
         await txn.delete('health_logs');
         await txn.delete('biometric_templates');
         await txn.delete('animals');
+        if (consents.isNotEmpty) {
+          await txn.delete('kvkk_consent');
+        }
       }
 
       for (final row in animals) {
@@ -326,6 +432,14 @@ class DatabaseService {
           conflictAlgorithm: ConflictAlgorithm.replace,
         );
       }
+
+      for (final row in consents) {
+        await txn.insert(
+          'kvkk_consent',
+          Map<String, Object?>.from(row),
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+      }
     });
 
     await refreshBiometricCache();
@@ -333,6 +447,7 @@ class DatabaseService {
       animals: animals.length,
       templates: templates.length,
       healthLogs: healthLogs.length,
+      consents: consents.length,
     );
   }
 }

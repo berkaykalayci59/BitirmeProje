@@ -6,10 +6,13 @@ import 'package:image/image.dart' as img;
 
 import 'package:akilli_suru_yonetimi/main.dart';
 import 'package:akilli_suru_yonetimi/models/domain_models.dart';
+import 'package:akilli_suru_yonetimi/screens/animal_detail_screen.dart';
+import 'package:akilli_suru_yonetimi/screens/register_animal_screen.dart';
 import 'package:akilli_suru_yonetimi/services/backup_service.dart';
 import 'package:akilli_suru_yonetimi/services/biometric_matcher.dart';
 import 'package:akilli_suru_yonetimi/services/image_preprocessing.dart';
 import 'package:akilli_suru_yonetimi/services/inference_service.dart';
+import 'package:akilli_suru_yonetimi/services/ocr_service.dart';
 import 'package:akilli_suru_yonetimi/services/yolox_decoder.dart';
 
 Float32List _basisVec(int dim, int index, {double val = 1.0}) {
@@ -284,6 +287,215 @@ void main() {
         ),
         throwsFormatException,
       );
+    });
+  });
+
+  group('PassportOcrParser Tests', () {
+    test('parses cattle passport fields cleanly', () {
+      const sampleText = '''
+T.C. TARIM VE ORMAN BAKANLIGI
+SIĞIR PASAPORTU
+Pasaport Seri No: A459021
+Küpe No: TR 81 04291234
+Doğum Tarihi: 14.03.2024
+Cinsiyeti: DİŞİ
+Irkı: SİMENTAL
+Anne Küpe No: TR 81 00001122
+''';
+      final parsed = PassportOcrParser.parse(sampleText);
+      expect(parsed.earTagNo, 'TR8104291234');
+      expect(parsed.birthDate, '2024-03-14');
+      expect(parsed.gender, 'female');
+      expect(parsed.breed, 'Simental');
+      expect(parsed.notes, contains('TR8100001122'));
+      expect(parsed.notes, contains('A459021'));
+    });
+
+    test('parses slash dates, male gender, Yerli Kara and handles missing fields', () {
+      const partialText = 'TR5900000001  05/11/2023  ERKEK  YERLİ KARA';
+      final parsed = PassportOcrParser.parse(partialText);
+      expect(parsed.earTagNo, 'TR5900000001');
+      expect(parsed.birthDate, '2023-11-05');
+      expect(parsed.gender, 'male');
+      expect(parsed.breed, 'Yerli Kara');
+      expect(parsed.notes, isNull);
+    });
+  });
+
+  group('RegisterAnimalScreen & Health Reminder Tests', () {
+    testWidgets('shows Pasaport Tara OCR only for cattle and updates breed hints', (
+      tester,
+    ) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: RegisterAnimalScreen(
+              engine: MockInferenceEngine(),
+              onRegistered: () {},
+            ),
+          ),
+        ),
+      );
+
+      // Default is cattle: Pasaport Tara (OCR), Cinsiyet, Doğum Tarihi and Simental chip visible
+      expect(find.text('Pasaport Tara (OCR)'), findsOneWidget);
+      expect(find.text('Simental'), findsOneWidget);
+      expect(find.text('Cinsiyet'), findsOneWidget);
+      expect(find.text('Doğum Tarihi'), findsOneWidget);
+
+      // Switch to sheep: Pasaport Tara (OCR) hidden, Merinos + gender/birthDate visible
+      await tester.tap(find.text('Koyun'));
+      await tester.pumpAndSettle();
+      expect(find.text('Pasaport Tara (OCR)'), findsNothing);
+      expect(find.text('Merinos'), findsOneWidget);
+      expect(find.text('Cinsiyet'), findsOneWidget);
+      expect(find.text('Doğum Tarihi'), findsOneWidget);
+
+      // Switch to goat: Pasaport Tara (OCR) hidden, Kıl Keçisi + gender/birthDate visible
+      await tester.tap(find.text('Keçi'));
+      await tester.pumpAndSettle();
+      expect(find.text('Pasaport Tara (OCR)'), findsNothing);
+      expect(find.text('Kıl Keçisi'), findsOneWidget);
+      expect(find.text('Cinsiyet'), findsOneWidget);
+      expect(find.text('Doğum Tarihi'), findsOneWidget);
+    });
+
+    test('skips notification scheduling when nextDueDate is null', () async {
+      var scheduledCount = 0;
+      HealthLog? persisted;
+
+      final logWithoutDate = await createHealthLogWithOptionalReminder(
+        animalId: 'a1',
+        animalDisplayName: 'TR5900000001',
+        recordType: HealthRecordType.vaccination,
+        title: 'Şap Aşısı',
+        withdrawalDays: 7,
+        eventDate: DateTime(2026, 12, 23),
+        nextDueDate: null,
+        persistLog: (l) async => persisted = l,
+        scheduleReminder: ({
+          required id,
+          required title,
+          required body,
+          required dueDate,
+        }) async {
+          scheduledCount++;
+        },
+      );
+
+      expect(persisted?.title, 'Şap Aşısı');
+      expect(logWithoutDate.notificationId, isNull);
+      expect(scheduledCount, 0);
+
+      final logWithDate = await createHealthLogWithOptionalReminder(
+        animalId: 'a1',
+        animalDisplayName: 'TR5900000001',
+        recordType: HealthRecordType.insemination,
+        title: 'Suni Tohumlama',
+        withdrawalDays: 0,
+        eventDate: DateTime(2026, 12, 23),
+        nextDueDate: DateTime(2027, 1, 15),
+        persistLog: (_) async {},
+        scheduleReminder: ({
+          required id,
+          required title,
+          required body,
+          required dueDate,
+        }) async {
+          scheduledCount++;
+        },
+      );
+
+      expect(logWithDate.notificationId, isNotNull);
+      expect(scheduledCount, 1);
+    });
+  });
+
+  group('CameraIsolatePreprocessor Tests', () {
+    test('converts YUV420 and BGRA8888 frames in Isolate and extracts ROI', () async {
+      const w = 120;
+      const h = 100;
+      final yPlane = Uint8List(w * h);
+      for (var y = 0; y < h; y++) {
+        for (var x = 0; x < w; x++) {
+          yPlane[y * w + x] = ((x * 2 + y) % 200) + 30;
+        }
+      }
+      final uvLen = (w ~/ 2) * (h ~/ 2);
+      final uPlane = Uint8List.fromList(List.filled(uvLen, 128));
+      final vPlane = Uint8List.fromList(List.filled(uvLen, 128));
+
+      final yuvFrame = RawCameraFrame(
+        format: CameraFrameFormat.yuv420,
+        width: w,
+        height: h,
+        planes: [
+          CameraPlaneData(bytes: yPlane, bytesPerRow: w, bytesPerPixel: 1),
+          CameraPlaneData(bytes: uPlane, bytesPerRow: w ~/ 2, bytesPerPixel: 1),
+          CameraPlaneData(bytes: vPlane, bytesPerRow: w ~/ 2, bytesPerPixel: 1),
+        ],
+      );
+
+      final prep = await CameraIsolatePreprocessor.prepareDetectorInput(
+        yuvFrame,
+        minLaplacian: 5.0,
+      );
+      expect(prep.width, w);
+      expect(prep.height, h);
+      expect(prep.detectorRgbBytes.length, 416 * 416 * 3);
+      // Letterbox corner padding value == 114
+      expect(prep.detectorRgbBytes[0], 114);
+      expect(prep.detectorRgbBytes[1], 114);
+      expect(prep.detectorRgbBytes[2], 114);
+
+      const roi = DetectionBox(
+        x1: 10,
+        y1: 10,
+        x2: 100,
+        y2: 90,
+        confidence: 0.92,
+        detectorClass: DetectorClass.cattleMuzzle,
+      );
+      const earTag = DetectionBox(
+        x1: 15,
+        y1: 15,
+        x2: 30,
+        y2: 30,
+        confidence: 0.88,
+        detectorClass: DetectorClass.earTag,
+      );
+
+      final roiTensor = await CameraIsolatePreprocessor.prepareEmbedderRoi(
+        frame: prep,
+        roi: roi,
+        allDetections: const [roi, earTag],
+      );
+      expect(roiTensor.length, 112 * 112 * 3);
+
+      // BGRA8888 frame + MockInferenceEngine.extractFromCameraFrame
+      final bgraBytes = Uint8List(w * h * 4);
+      for (var i = 0; i < w * h; i++) {
+        bgraBytes[i * 4] = 80;      // B
+        bgraBytes[i * 4 + 1] = 140; // G
+        bgraBytes[i * 4 + 2] = 200; // R
+        bgraBytes[i * 4 + 3] = 255; // A
+      }
+      final bgraFrame = RawCameraFrame(
+        format: CameraFrameFormat.bgra8888,
+        width: w,
+        height: h,
+        planes: [
+          CameraPlaneData(bytes: bgraBytes, bytesPerRow: w * 4, bytesPerPixel: 4),
+        ],
+      );
+
+      final mockEngine = MockInferenceEngine();
+      final extracted = await mockEngine.extractFromCameraFrame(
+        frame: bgraFrame,
+        species: AnimalSpecies.cattle,
+      );
+      expect(extracted.primaryEmbedding.length, 512);
+      expect(extracted.primaryModality, BiometricModality.cattleMuzzle);
     });
   });
 }

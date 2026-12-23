@@ -12,7 +12,12 @@ import '../models/domain_models.dart';
 import 'image_preprocessing.dart';
 import 'yolox_decoder.dart';
 
-export 'image_preprocessing.dart' show QualityCheckResult;
+export 'image_preprocessing.dart'
+    show
+        CameraFrameFormat,
+        CameraPlaneData,
+        QualityCheckResult,
+        RawCameraFrame;
 
 /// Model çıkarım sonucu (mock veya gerçek 2 aşamalı TFLite hattı).
 class ExtractedBiometrics {
@@ -109,10 +114,16 @@ abstract class BiometricInferenceEngine {
     required File imageFile,
     required AnimalSpecies species,
   });
+
+  Future<ExtractedBiometrics> extractFromCameraFrame({
+    required RawCameraFrame frame,
+    required AnimalSpecies species,
+  });
 }
 
-class _PreparedWholeFrame {
-  const _PreparedWholeFrame({
+/// Isolate içinde hazırlanmış tam kare çıktısı (`416x416` letterbox + RGB ham baytlar).
+class PreparedCameraFrame {
+  const PreparedCameraFrame({
     required this.decodedBytes,
     required this.width,
     required this.height,
@@ -135,72 +146,100 @@ class _PreparedWholeFrame {
   final Float32List fallbackEmbedderInput;
 }
 
-/// Arka plan Isolate içinde görüntü okuma + kalite kapısı + letterbox + CLAHE çalıştırır.
-Future<_PreparedWholeFrame> _prepareWholeFrameInIsolate(
-  Uint8List encodedBytes,
+PreparedCameraFrame _buildPreparedFrameSync(
+  img.Image rgb,
   bool applyClahe,
   double minLaplacian,
+  int padValue,
 ) {
-  return Isolate.run(() {
-    final decoded = img.decodeImage(encodedBytes);
-    if (decoded == null) {
-      throw StateError('Görüntü çözümlenemedi.');
-    }
-    final rgb = decoded.numChannels == 3
-        ? decoded
-        : decoded.convert(numChannels: 3);
-    final quality = ImagePreprocessor.checkQuality(
-      rgb,
-      minLaplacian: minLaplacian,
-    );
-    final lb = ImagePreprocessor.letterboxRgb(rgb);
-    final detBytes = ImagePreprocessor.toDetectorUint8Input(lb.image);
-    final fallbackInput = ImagePreprocessor.preprocessRoiForEmbedder(
-      rgb,
-      applyClahe: applyClahe,
-    );
+  final quality = ImagePreprocessor.checkQuality(
+    rgb,
+    minLaplacian: minLaplacian,
+  );
+  final lb = ImagePreprocessor.letterboxRgb(rgb, padValue: padValue);
+  final detBytes = ImagePreprocessor.toDetectorUint8Input(lb.image);
+  final fallbackInput = ImagePreprocessor.preprocessRoiForEmbedder(
+    rgb,
+    applyClahe: applyClahe,
+  );
 
-    return _PreparedWholeFrame(
-      decodedBytes: rgb.getBytes(order: img.ChannelOrder.rgb),
-      width: rgb.width,
-      height: rgb.height,
-      quality: quality,
-      letterboxScale: lb.scale,
-      padLeft: lb.padLeft,
-      padTop: lb.padTop,
-      detectorRgbBytes: detBytes,
-      fallbackEmbedderInput: fallbackInput,
-    );
-  });
+  return PreparedCameraFrame(
+    decodedBytes: rgb.getBytes(order: img.ChannelOrder.rgb),
+    width: rgb.width,
+    height: rgb.height,
+    quality: quality,
+    letterboxScale: lb.scale,
+    padLeft: lb.padLeft,
+    padTop: lb.padTop,
+    detectorRgbBytes: detBytes,
+    fallbackEmbedderInput: fallbackInput,
+  );
 }
 
-Future<Float32List> _cropAndPreprocessRoiInIsolate({
-  required Uint8List rgbBytes,
-  required int width,
-  required int height,
-  required DetectionBox roi,
-  required List<List<double>> relativeEarTags,
-  required bool applyClahe,
-}) {
-  return Isolate.run(() {
-    final full = img.Image.fromBytes(
-      width: width,
-      height: height,
-      bytes: rgbBytes.buffer,
-      numChannels: 3,
-      order: img.ChannelOrder.rgb,
-    );
-    final x = roi.x1.floor().clamp(0, width - 1);
-    final y = roi.y1.floor().clamp(0, height - 1);
-    final cropW = roi.width.ceil().clamp(1, width - x);
-    final cropH = roi.height.ceil().clamp(1, height - y);
-    final cropped = img.copyCrop(full, x: x, y: y, width: cropW, height: cropH);
-    return ImagePreprocessor.preprocessRoiForEmbedder(
-      cropped,
-      earTagBoxesXyxy: relativeEarTags,
-      applyClahe: applyClahe,
-    );
-  });
+/// Canlı kamera karelerini ve dosya görsellerini ana UI thread'ini kilitlemeden
+/// arka plan `Isolate`'inde TFLite girişine hazırlar.
+class CameraIsolatePreprocessor {
+  static Future<PreparedCameraFrame> prepareFromEncodedBytes(
+    Uint8List encodedBytes, {
+    bool applyClahe = true,
+    double minLaplacian = 60.0,
+    int padValue = 114,
+  }) {
+    return Isolate.run(() {
+      final decoded = img.decodeImage(encodedBytes);
+      if (decoded == null) {
+        throw StateError('Görüntü çözümlenemedi.');
+      }
+      final rgb = decoded.numChannels == 3
+          ? decoded
+          : decoded.convert(numChannels: 3);
+      return _buildPreparedFrameSync(rgb, applyClahe, minLaplacian, padValue);
+    });
+  }
+
+  /// `YUV420/BGRA → RGB` + `416×416` letterbox (`pad_value: 114`) adımını Isolate'te çalıştırır.
+  static Future<PreparedCameraFrame> prepareDetectorInput(
+    RawCameraFrame frame, {
+    bool applyClahe = true,
+    double minLaplacian = 60.0,
+    int padValue = 114,
+  }) {
+    return Isolate.run(() {
+      final rgb = ImagePreprocessor.cameraFrameToRgb(frame);
+      return _buildPreparedFrameSync(rgb, applyClahe, minLaplacian, padValue);
+    });
+  }
+
+  /// `ear_tag` maskeleme + `112×112` kırpma + `LAB` `L`-kanalı `CLAHE` adımını Isolate'te çalıştırır.
+  static Future<Float32List> prepareEmbedderRoi({
+    required PreparedCameraFrame frame,
+    required DetectionBox roi,
+    required List<DetectionBox> allDetections,
+    bool applyClahe = true,
+    double claheClipLimit = 2.0,
+  }) {
+    final relativeEarTags = YoloxDecoder.earTagsRelativeToRoi(roi, allDetections);
+    return Isolate.run(() {
+      final full = img.Image.fromBytes(
+        width: frame.width,
+        height: frame.height,
+        bytes: frame.decodedBytes.buffer,
+        numChannels: 3,
+        order: img.ChannelOrder.rgb,
+      );
+      final x = roi.x1.floor().clamp(0, frame.width - 1);
+      final y = roi.y1.floor().clamp(0, frame.height - 1);
+      final cropW = roi.width.ceil().clamp(1, frame.width - x);
+      final cropH = roi.height.ceil().clamp(1, frame.height - y);
+      final cropped = img.copyCrop(full, x: x, y: y, width: cropW, height: cropH);
+      return ImagePreprocessor.preprocessRoiForEmbedder(
+        cropped,
+        earTagBoxesXyxy: relativeEarTags,
+        applyClahe: applyClahe,
+        claheClipLimit: claheClipLimit,
+      );
+    });
+  }
 }
 
 /// Faz 0–3 arası UI & SQLite testleri için `Isolate` + gerçek ön işleme kullanan mock motor.
@@ -208,16 +247,12 @@ class MockInferenceEngine implements BiometricInferenceEngine {
   @override
   bool get isMock => true;
 
-  @override
-  Future<ExtractedBiometrics> extractFromFile({
-    required File imageFile,
-    required AnimalSpecies species,
-  }) async {
-    final sw = Stopwatch()..start();
-    final bytes = await imageFile.readAsBytes();
-    final prep = await _prepareWholeFrameInIsolate(bytes, true, 15.0);
+  ExtractedBiometrics _buildMockFromPrepared(
+    PreparedCameraFrame prep,
+    AnimalSpecies species,
+    Stopwatch sw,
+  ) {
     final input = prep.fallbackEmbedderInput;
-
     final raw = Float32List(512);
     final stride = math.max(1, input.length ~/ 512);
     for (var i = 0; i < 512; i++) {
@@ -241,9 +276,38 @@ class MockInferenceEngine implements BiometricInferenceEngine {
       primaryEmbedding: normalized,
       primaryModality: modality,
       inferenceMs: sw.elapsedMilliseconds,
-      modelVersion: 'mock-v0.2.0',
+      modelVersion: 'mock-v0.3.0',
       quality: prep.quality,
     );
+  }
+
+  @override
+  Future<ExtractedBiometrics> extractFromFile({
+    required File imageFile,
+    required AnimalSpecies species,
+  }) async {
+    final sw = Stopwatch()..start();
+    final bytes = await imageFile.readAsBytes();
+    final prep = await CameraIsolatePreprocessor.prepareFromEncodedBytes(
+      bytes,
+      applyClahe: true,
+      minLaplacian: 15.0,
+    );
+    return _buildMockFromPrepared(prep, species, sw);
+  }
+
+  @override
+  Future<ExtractedBiometrics> extractFromCameraFrame({
+    required RawCameraFrame frame,
+    required AnimalSpecies species,
+  }) async {
+    final sw = Stopwatch()..start();
+    final prep = await CameraIsolatePreprocessor.prepareDetectorInput(
+      frame,
+      applyClahe: true,
+      minLaplacian: 15.0,
+    );
+    return _buildMockFromPrepared(prep, species, sw);
   }
 }
 
@@ -301,12 +365,35 @@ class TfliteInferenceEngine implements BiometricInferenceEngine {
   }) async {
     final sw = Stopwatch()..start();
     final bytes = await imageFile.readAsBytes();
-    final prep = await _prepareWholeFrameInIsolate(
+    final prep = await CameraIsolatePreprocessor.prepareFromEncodedBytes(
       bytes,
-      spec.claheEnabled,
-      spec.minLaplacianVar,
+      applyClahe: spec.claheEnabled,
+      minLaplacian: spec.minLaplacianVar,
+      padValue: spec.detectorPadValue,
     );
+    return _extractFromPrepared(prep, species, sw);
+  }
 
+  @override
+  Future<ExtractedBiometrics> extractFromCameraFrame({
+    required RawCameraFrame frame,
+    required AnimalSpecies species,
+  }) async {
+    final sw = Stopwatch()..start();
+    final prep = await CameraIsolatePreprocessor.prepareDetectorInput(
+      frame,
+      applyClahe: spec.claheEnabled,
+      minLaplacian: spec.minLaplacianVar,
+      padValue: spec.detectorPadValue,
+    );
+    return _extractFromPrepared(prep, species, sw);
+  }
+
+  Future<ExtractedBiometrics> _extractFromPrepared(
+    PreparedCameraFrame prep,
+    AnimalSpecies species,
+    Stopwatch sw,
+  ) async {
     final detections = detector != null
         ? _runDetector(prep)
         : const <DetectionBox>[];
@@ -387,7 +474,7 @@ class TfliteInferenceEngine implements BiometricInferenceEngine {
     );
   }
 
-  List<DetectionBox> _runDetector(_PreparedWholeFrame prep) {
+  List<DetectionBox> _runDetector(PreparedCameraFrame prep) {
     final det = detector!;
     final inTensor = det.getInputTensor(0);
     final isFloat = inTensor.type == TensorType.float32;
@@ -435,19 +522,17 @@ class TfliteInferenceEngine implements BiometricInferenceEngine {
   }
 
   Future<Float32List> _runEmbedderOnRoi({
-    required _PreparedWholeFrame prep,
+    required PreparedCameraFrame prep,
     required DetectionBox roi,
     required List<DetectionBox> allDetections,
     required BiometricModality modality,
   }) async {
-    final relTags = YoloxDecoder.earTagsRelativeToRoi(roi, allDetections);
-    final tensor = await _cropAndPreprocessRoiInIsolate(
-      rgbBytes: prep.decodedBytes,
-      width: prep.width,
-      height: prep.height,
+    final tensor = await CameraIsolatePreprocessor.prepareEmbedderRoi(
+      frame: prep,
       roi: roi,
-      relativeEarTags: relTags,
+      allDetections: allDetections,
       applyClahe: spec.claheEnabled,
+      claheClipLimit: spec.claheClipLimit,
     );
     return _runEmbedderTensor(modality, tensor);
   }

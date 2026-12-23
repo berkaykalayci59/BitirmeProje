@@ -11,7 +11,7 @@ import '../services/ocr_service.dart';
 import 'camera_capture_screen.dart';
 
 /// 2 Adımlı Hayvan Kayıt (Enrollment) Ekranı:
-/// 1) Kimlik Belgesi OCR / Manuel TÜRKVET küpe bilgisi
+/// 1) Kimlik Bilgileri (Sığır sekmesine özel Pasaport Tara OCR + manuel TÜRKVET küpe no)
 /// 2) 3 farklı açıdan (Düz, Hafif Sol, Hafif Sağ) biyometrik şablon kaydı
 class RegisterAnimalScreen extends StatefulWidget {
   const RegisterAnimalScreen({
@@ -31,11 +31,14 @@ class _RegisterAnimalScreenState extends State<RegisterAnimalScreen> {
   final _earTagCtrl = TextEditingController();
   final _nameCtrl = TextEditingController();
   final _breedCtrl = TextEditingController();
+  final _birthDateCtrl = TextEditingController();
+  final _notesCtrl = TextEditingController();
   final _picker = ImagePicker();
   final _ocr = OfflineOcrService();
   final _uuid = const Uuid();
 
   AnimalSpecies _species = AnimalSpecies.cattle;
+  String _gender = 'unknown';
   bool _busy = false;
   final Map<AngleLabel, ExtractedBiometrics> _captured = {};
 
@@ -50,10 +53,14 @@ class _RegisterAnimalScreenState extends State<RegisterAnimalScreen> {
     _earTagCtrl.dispose();
     _nameCtrl.dispose();
     _breedCtrl.dispose();
+    _birthDateCtrl.dispose();
+    _notesCtrl.dispose();
     super.dispose();
   }
 
-  Future<void> _scanPassportWithOcr() async {
+  /// Sadece Sığır sekmesinde sunulan çevrimdışı pasaport OCR ayrıştırıcısı.
+  Future<void> _scanCattlePassportWithOcr() async {
+    if (_species != AnimalSpecies.cattle) return;
     setState(() => _busy = true);
     try {
       final picked = await _picker.pickImage(
@@ -61,20 +68,45 @@ class _RegisterAnimalScreenState extends State<RegisterAnimalScreen> {
         maxWidth: 1600,
       );
       if (picked == null) return;
-      final tag = await _ocr.extractEarTagFromImagePath(picked.path);
+      final parsed = await _ocr.scanPassportFromImagePath(picked.path);
       if (!mounted) return;
-      if (tag != null) {
-        _earTagCtrl.text = tag;
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('OCR ile küpe no okundu: $tag')),
-        );
-      } else {
+
+      if (!parsed.hasAnyField) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
-            content: Text('Belge okunamadı, lütfen küpe numarasını elle girin.'),
+            content: Text(
+              'Pasaport bilgileri okunamadı, lütfen alanları elle girin.',
+            ),
           ),
         );
+        return;
       }
+
+      setState(() {
+        if (parsed.earTagNo != null) _earTagCtrl.text = parsed.earTagNo!;
+        if (parsed.birthDate != null) _birthDateCtrl.text = parsed.birthDate!;
+        if (parsed.gender != null) _gender = parsed.gender!;
+        if (parsed.breed != null) _breedCtrl.text = parsed.breed!;
+        if (parsed.notes != null) {
+          final existing = _notesCtrl.text.trim();
+          _notesCtrl.text = existing.isEmpty
+              ? parsed.notes!
+              : '$existing • ${parsed.notes!}';
+        }
+      });
+
+      final filled = <String>[
+        if (parsed.earTagNo != null) 'Küpe',
+        if (parsed.birthDate != null) 'Doğum Tarihi',
+        if (parsed.gender != null) 'Cinsiyet',
+        if (parsed.breed != null) 'Irk',
+        if (parsed.notes != null) 'Notlar',
+      ];
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Pasaporttan okundu: ${filled.join(', ')}'),
+        ),
+      );
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -141,6 +173,11 @@ class _RegisterAnimalScreenState extends State<RegisterAnimalScreen> {
             : _earTagCtrl.text.trim(),
         nameOrCode: _nameCtrl.text.trim().isEmpty ? null : _nameCtrl.text.trim(),
         breed: _breedCtrl.text.trim().isEmpty ? null : _breedCtrl.text.trim(),
+        gender: _gender,
+        birthDate: _birthDateCtrl.text.trim().isEmpty
+            ? null
+            : _birthDateCtrl.text.trim(),
+        notes: _notesCtrl.text.trim().isEmpty ? null : _notesCtrl.text.trim(),
         createdAt: now,
         updatedAt: now,
       );
@@ -171,6 +208,9 @@ class _RegisterAnimalScreenState extends State<RegisterAnimalScreen> {
         _earTagCtrl.clear();
         _nameCtrl.clear();
         _breedCtrl.clear();
+        _birthDateCtrl.clear();
+        _notesCtrl.clear();
+        _gender = 'unknown';
       });
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('Hayvan şifreli veri tabanına kaydedildi.')),
@@ -184,6 +224,7 @@ class _RegisterAnimalScreenState extends State<RegisterAnimalScreen> {
   @override
   Widget build(BuildContext context) {
     final readyToSave = _captured.length == _requiredAngles.length && !_busy;
+    final breedHint = _species.exampleBreeds.take(3).join(', ');
 
     return ListView(
       padding: const EdgeInsets.all(16),
@@ -199,6 +240,10 @@ class _RegisterAnimalScreenState extends State<RegisterAnimalScreen> {
                 (s) => ButtonSegment<AnimalSpecies>(
                   value: s,
                   label: Text(s.labelTr),
+                  icon: Text(
+                    s.speciesEmoji,
+                    style: const TextStyle(fontSize: 18),
+                  ),
                 ),
               )
               .toList(),
@@ -208,28 +253,24 @@ class _RegisterAnimalScreenState extends State<RegisterAnimalScreen> {
             _captured.clear();
           }),
         ),
+        if (_species == AnimalSpecies.cattle) ...[
+          const SizedBox(height: 12),
+          SizedBox(
+            height: 48,
+            child: FilledButton.tonalIcon(
+              onPressed: _busy ? null : _scanCattlePassportWithOcr,
+              icon: const Icon(Icons.document_scanner_outlined),
+              label: const Text('Pasaport Tara (OCR)'),
+            ),
+          ),
+        ],
         const SizedBox(height: 12),
-        Row(
-          children: [
-            Expanded(
-              child: TextField(
-                controller: _earTagCtrl,
-                decoration: const InputDecoration(
-                  labelText: 'TÜRKVET Küpe No (Örn: TR-81-0429)',
-                  border: OutlineInputBorder(),
-                ),
-              ),
-            ),
-            const SizedBox(width: 8),
-            SizedBox(
-              height: 56,
-              child: OutlinedButton.icon(
-                onPressed: _busy ? null : _scanPassportWithOcr,
-                icon: const Icon(Icons.document_scanner_outlined),
-                label: const Text('OCR'),
-              ),
-            ),
-          ],
+        TextField(
+          controller: _earTagCtrl,
+          decoration: const InputDecoration(
+            labelText: 'TÜRKVET Küpe No (Örn: TR-81-0429)',
+            border: OutlineInputBorder(),
+          ),
         ),
         const SizedBox(height: 10),
         TextField(
@@ -243,33 +284,81 @@ class _RegisterAnimalScreenState extends State<RegisterAnimalScreen> {
         TextField(
           controller: _breedCtrl,
           decoration: InputDecoration(
-            labelText: 'Irk',
-            hintText: 'Örn: ${_species.exampleBreeds.first}',
+            labelText: 'Irk (Örn: $breedHint)',
             border: const OutlineInputBorder(),
-          ),
-        ),
-        const SizedBox(height: 6),
-        Align(
-          alignment: Alignment.centerLeft,
-          child: Text(
-            '${_species.labelTr} ırk örnekleri (seçmek için dokunun):',
-            style: Theme.of(context).textTheme.bodySmall,
           ),
         ),
         const SizedBox(height: 6),
         Wrap(
           spacing: 6,
-          runSpacing: 6,
-          children: _species.exampleBreeds
-              .map(
-                (breed) => ActionChip(
-                  label: Text(breed),
-                  onPressed: _busy
-                      ? null
-                      : () => setState(() => _breedCtrl.text = breed),
+          runSpacing: 4,
+          children: [
+            for (final b in _species.exampleBreeds.take(4))
+              ActionChip(
+                label: Text(b, style: const TextStyle(fontSize: 12)),
+                visualDensity: VisualDensity.compact,
+                onPressed: () => setState(() => _breedCtrl.text = b),
+              ),
+          ],
+        ),
+        const SizedBox(height: 10),
+        Row(
+          children: [
+            Expanded(
+              child: DropdownButtonFormField<String>(
+                initialValue: _gender,
+                decoration: const InputDecoration(
+                  labelText: 'Cinsiyet',
+                  border: OutlineInputBorder(),
                 ),
-              )
-              .toList(),
+                items: const [
+                  DropdownMenuItem(value: 'unknown', child: Text('Belirtilmedi')),
+                  DropdownMenuItem(value: 'female', child: Text('Dişi')),
+                  DropdownMenuItem(value: 'male', child: Text('Erkek')),
+                ],
+                onChanged: (v) => setState(() => _gender = v ?? 'unknown'),
+              ),
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: TextField(
+                controller: _birthDateCtrl,
+                decoration: InputDecoration(
+                  labelText: 'Doğum Tarihi',
+                  hintText: 'YYYY-AA-GG',
+                  border: const OutlineInputBorder(),
+                  suffixIcon: IconButton(
+                    tooltip: 'Takvimden Seç',
+                    icon: const Icon(Icons.calendar_today_outlined),
+                    onPressed: () async {
+                      final picked = await showDatePicker(
+                        context: context,
+                        initialDate: DateTime.now(),
+                        firstDate: DateTime(2005),
+                        lastDate: DateTime.now(),
+                      );
+                      if (picked != null && mounted) {
+                        setState(() {
+                          _birthDateCtrl.text =
+                              picked.toIso8601String().substring(0, 10);
+                        });
+                      }
+                    },
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 10),
+        TextField(
+          controller: _notesCtrl,
+          decoration: InputDecoration(
+            labelText: _species == AnimalSpecies.cattle
+                ? 'Notlar (Anne Küpe / Pasaport Seri No vb.)'
+                : 'Notlar (Opsiyonel)',
+            border: const OutlineInputBorder(),
+          ),
         ),
         const SizedBox(height: 20),
         const Text(
