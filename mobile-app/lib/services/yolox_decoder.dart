@@ -59,6 +59,7 @@ class YoloxDecoder {
     double confThreshold = 0.50,
     double nmsIouThreshold = 0.45,
     bool applyGridAndExpDecode = true,
+    bool applySigmoid = false,
   }) {
     if (rawOutput.length != totalAnchors) {
       throw ArgumentError(
@@ -76,13 +77,13 @@ class YoloxDecoder {
           final row = rawOutput[anchorIdx++];
           if (row.length < 5 + numClasses) continue;
 
-          final objScore = _toProb(row[4]);
+          final objScore = _toProb(row[4], forceSigmoid: applySigmoid);
           if (objScore < confThreshold) continue;
 
           var bestCls = -1;
           var bestClsScore = 0.0;
           for (var c = 0; c < numClasses; c++) {
-            final clsProb = _toProb(row[5 + c]);
+            final clsProb = _toProb(row[5 + c], forceSigmoid: applySigmoid);
             if (clsProb > bestClsScore) {
               bestClsScore = clsProb;
               bestCls = c;
@@ -158,8 +159,8 @@ class YoloxDecoder {
     return relative;
   }
 
-  static double _toProb(double val) {
-    if (val >= 0.0 && val <= 1.0) return val;
+  static double _toProb(double val, {bool forceSigmoid = false}) {
+    if (!forceSigmoid && val >= 0.0 && val <= 1.0) return val;
     return 1.0 / (1.0 + math.exp(-val.clamp(-20.0, 20.0)));
   }
 

@@ -112,6 +112,34 @@ class _RegisterAnimalScreenState extends State<RegisterAnimalScreen> {
     }
   }
 
+  /// Koyun ve keçi kulak küpesinden çevrimdışı OCR ile küpe numarası okur.
+  Future<void> _scanEarTagWithOcr() async {
+    setState(() => _busy = true);
+    try {
+      final picked = await _picker.pickImage(
+        source: ImageSource.camera,
+        maxWidth: 1600,
+      );
+      if (picked == null) return;
+      final tag = await _ocr.extractEarTagFromImagePath(picked.path);
+      if (!mounted) return;
+      if (tag != null) {
+        setState(() => _earTagCtrl.text = tag);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('OCR ile küpe no okundu: $tag')),
+        );
+      } else {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Küpe okunamadı, lütfen numarayı elle girin.'),
+          ),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
   Future<void> _captureAngle(AngleLabel angle, ImageSource source) async {
     setState(() => _busy = true);
     try {
@@ -182,20 +210,31 @@ class _RegisterAnimalScreenState extends State<RegisterAnimalScreen> {
         updatedAt: now,
       );
 
-      final templates = _captured.entries
-          .map(
-            (e) => BiometricTemplate(
+      final templates = <BiometricTemplate>[
+        for (final e in _captured.entries) ...[
+          BiometricTemplate(
+            id: _uuid.v4(),
+            animalId: animalId,
+            modality: e.value.primaryModality,
+            angleLabel: e.key,
+            embedding: e.value.primaryEmbedding,
+            modelVersion: e.value.modelVersion,
+            qualityScore: e.value.quality.laplacianVariance,
+            capturedAt: now,
+          ),
+          if (e.value.secondaryCattleFaceEmbedding != null)
+            BiometricTemplate(
               id: _uuid.v4(),
               animalId: animalId,
-              modality: e.value.primaryModality,
+              modality: BiometricModality.cattleFace,
               angleLabel: e.key,
-              embedding: e.value.primaryEmbedding,
+              embedding: e.value.secondaryCattleFaceEmbedding!,
               modelVersion: e.value.modelVersion,
               qualityScore: e.value.quality.laplacianVariance,
               capturedAt: now,
             ),
-          )
-          .toList();
+        ],
+      ];
 
       await DatabaseService.instance.insertAnimalWithTemplates(
         animal: animal,
@@ -265,12 +304,29 @@ class _RegisterAnimalScreenState extends State<RegisterAnimalScreen> {
           ),
         ],
         const SizedBox(height: 12),
-        TextField(
-          controller: _earTagCtrl,
-          decoration: const InputDecoration(
-            labelText: 'TÜRKVET Küpe No (Örn: TR-81-0429)',
-            border: OutlineInputBorder(),
-          ),
+        Row(
+          children: [
+            Expanded(
+              child: TextField(
+                controller: _earTagCtrl,
+                decoration: const InputDecoration(
+                  labelText: 'TÜRKVET Küpe No (Örn: TR-81-0429)',
+                  border: OutlineInputBorder(),
+                ),
+              ),
+            ),
+            if (_species != AnimalSpecies.cattle) ...[
+              const SizedBox(width: 8),
+              SizedBox(
+                height: 56,
+                child: OutlinedButton.icon(
+                  onPressed: _busy ? null : _scanEarTagWithOcr,
+                  icon: const Icon(Icons.document_scanner_outlined),
+                  label: const Text('OCR'),
+                ),
+              ),
+            ],
+          ],
         ),
         const SizedBox(height: 10),
         TextField(

@@ -453,11 +453,10 @@ class ImagePreprocessor {
     if (applyClahe) {
       processed = applyClaheLab(processed, clipLimit: claheClipLimit);
     }
-    final resized = img.copyResize(
+    final resized = _resizeBilinearOpenCv(
       processed,
-      width: targetSize,
-      height: targetSize,
-      interpolation: img.Interpolation.linear,
+      targetWidth: targetSize,
+      targetHeight: targetSize,
     );
     final tensor = Float32List(targetSize * targetSize * 3);
     var idx = 0;
@@ -566,7 +565,7 @@ class ImagePreprocessor {
         return Uint8List.fromList(List.generate(256, (i) => i));
       }
 
-      final limit = math.max(1, (clipLimit * total / 256.0).round());
+      final limit = math.max(1, (clipLimit * total / 256.0).floor());
       var excess = 0;
       for (var i = 0; i < 256; i++) {
         if (hist[i] > limit) {
@@ -576,9 +575,18 @@ class ImagePreprocessor {
       }
 
       final binIncr = excess ~/ 256;
-      final rem = excess % 256;
+      var rem = excess % 256;
       for (var i = 0; i < 256; i++) {
-        hist[i] += binIncr + (i < rem ? 1 : 0);
+        hist[i] += binIncr;
+      }
+      if (rem > 0) {
+        final step = math.max(1, 256 ~/ rem);
+        var idx = 0;
+        while (rem > 0) {
+          hist[idx % 256]++;
+          idx += step;
+          rem--;
+        }
       }
 
       final lut = Uint8List(256);
@@ -591,20 +599,24 @@ class ImagePreprocessor {
       return lut;
     });
 
-    // Karo merkezleri arasında bilineer interpolasyon
+    // Karo merkezleri arasında OpenCV-uyumlu bilineer interpolasyon
     final out = Uint8List(width * height);
+    final invTileW = 1.0 / tileW;
+    final invTileH = 1.0 / tileH;
     for (var y = 0; y < height; y++) {
-      final fy = ((y + 0.5) / tileH) - 0.5;
-      final ty0 = fy.floor().clamp(0, tyCount - 1);
-      final ty1 = (ty0 + 1).clamp(0, tyCount - 1);
-      final wy = ty0 == ty1 ? 0.0 : (fy - ty0).clamp(0.0, 1.0);
+      final tyf = y * invTileH - 0.5;
+      var ty0 = tyf.floor();
+      final wy = tyf - ty0;
+      final ty1 = math.min(ty0 + 1, tyCount - 1);
+      if (ty0 < 0) ty0 = 0;
 
       final rowOffset = y * width;
       for (var x = 0; x < width; x++) {
-        final fx = ((x + 0.5) / tileW) - 0.5;
-        final tx0 = fx.floor().clamp(0, txCount - 1);
-        final tx1 = (tx0 + 1).clamp(0, txCount - 1);
-        final wx = tx0 == tx1 ? 0.0 : (fx - tx0).clamp(0.0, 1.0);
+        final txf = x * invTileW - 0.5;
+        var tx0 = txf.floor();
+        final wx = txf - tx0;
+        final tx1 = math.min(tx0 + 1, txCount - 1);
+        if (tx0 < 0) tx0 = 0;
 
         final v = plane[rowOffset + x];
         final q00 = luts[ty0 * txCount + tx0][v];
@@ -615,6 +627,78 @@ class ImagePreprocessor {
         final top = q00 * (1.0 - wx) + q10 * wx;
         final bot = q01 * (1.0 - wx) + q11 * wx;
         out[rowOffset + x] = (top * (1.0 - wy) + bot * wy).round().clamp(0, 255);
+      }
+    }
+    return out;
+  }
+
+  /// OpenCV `cv2.resize(..., interpolation=cv2.INTER_LINEAR)` ile birebir uyumlu
+  /// piksel-merkezli (`(x + 0.5) * src / dst - 0.5`) bilineer ölçekleme.
+  static img.Image _resizeBilinearOpenCv(
+    img.Image src, {
+    required int targetWidth,
+    required int targetHeight,
+  }) {
+    final sw = src.width;
+    final sh = src.height;
+    if (sw == targetWidth && sh == targetHeight) return src;
+
+    final out = img.Image(width: targetWidth, height: targetHeight, numChannels: 3);
+    final scaleX = sw / targetWidth;
+    final scaleY = sh / targetHeight;
+
+    for (var y = 0; y < targetHeight; y++) {
+      final sy = (y + 0.5) * scaleY - 0.5;
+      final int y0;
+      final int y1;
+      final double wy;
+      if (sy <= 0.0) {
+        y0 = 0;
+        y1 = 0;
+        wy = 0.0;
+      } else if (sy >= sh - 1) {
+        y0 = sh - 1;
+        y1 = sh - 1;
+        wy = 0.0;
+      } else {
+        y0 = sy.floor();
+        y1 = y0 + 1;
+        wy = sy - y0;
+      }
+
+      for (var x = 0; x < targetWidth; x++) {
+        final sx = (x + 0.5) * scaleX - 0.5;
+        final int x0;
+        final int x1;
+        final double wx;
+        if (sx <= 0.0) {
+          x0 = 0;
+          x1 = 0;
+          wx = 0.0;
+        } else if (sx >= sw - 1) {
+          x0 = sw - 1;
+          x1 = sw - 1;
+          wx = 0.0;
+        } else {
+          x0 = sx.floor();
+          x1 = x0 + 1;
+          wx = sx - x0;
+        }
+
+        final p00 = src.getPixel(x0, y0);
+        final p10 = src.getPixel(x1, y0);
+        final p01 = src.getPixel(x0, y1);
+        final p11 = src.getPixel(x1, y1);
+
+        final w00 = (1.0 - wx) * (1.0 - wy);
+        final w10 = wx * (1.0 - wy);
+        final w01 = (1.0 - wx) * wy;
+        final w11 = wx * wy;
+
+        final r = (p00.r * w00 + p10.r * w10 + p01.r * w01 + p11.r * w11).round().clamp(0, 255);
+        final g = (p00.g * w00 + p10.g * w10 + p01.g * w01 + p11.g * w11).round().clamp(0, 255);
+        final b = (p00.b * w00 + p10.b * w10 + p01.b * w01 + p11.b * w11).round().clamp(0, 255);
+        out.setPixelRgb(x, y, r, g, b);
       }
     }
     return out;

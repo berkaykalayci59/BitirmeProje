@@ -22,14 +22,49 @@ class IdentifyScreen extends StatefulWidget {
 
 class _IdentifyScreenState extends State<IdentifyScreen> {
   final ImagePicker _picker = ImagePicker();
-  final BiometricMatcher _matcher = const BiometricMatcher();
+  MatchingConfig _config = const MatchingConfig(
+    modalityThresholds: MatchingConfig.defaultModalityThresholds,
+  );
+  BiometricMatcher _matcher = const BiometricMatcher(
+    config: MatchingConfig(
+      modalityThresholds: MatchingConfig.defaultModalityThresholds,
+    ),
+  );
 
   AnimalSpecies _selectedSpecies = AnimalSpecies.cattle;
+  bool _cattleFaceMultiFrameOverride = false;
   bool _busy = false;
   MatchDecision? _decision;
   QualityCheckResult? _quality;
   File? _lastImage;
   String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadMetadataConfig();
+  }
+
+  Future<void> _loadMetadataConfig() async {
+    final loaded = await MatchingConfig.loadFromAssets();
+    if (!mounted) return;
+    setState(() {
+      _config = loaded;
+      _matcher = BiometricMatcher(config: loaded);
+    });
+  }
+
+  int get _targetFrameCount {
+    if (_selectedSpecies == AnimalSpecies.cattle) {
+      return _cattleFaceMultiFrameOverride
+          ? _config.recommendedFramesFor(
+              AnimalSpecies.cattle,
+              cattleFaceOnly: true,
+            )
+          : _config.recommendedFramesFor(AnimalSpecies.cattle);
+    }
+    return _config.recommendedFramesFor(_selectedSpecies);
+  }
 
   Future<void> _captureAndIdentify(ImageSource source) async {
     setState(() {
@@ -38,31 +73,44 @@ class _IdentifyScreenState extends State<IdentifyScreen> {
     });
 
     try {
-      final File? file;
+      final List<File> files;
+      final desiredFrames = _targetFrameCount;
       if (source == ImageSource.camera) {
-        file = await Navigator.of(context).push<File?>(
-          MaterialPageRoute(
-            builder: (_) => CameraCaptureScreen(species: _selectedSpecies),
-          ),
+        files = await CameraCaptureScreen.captureFrames(
+          context,
+          species: _selectedSpecies,
+          frameCount: desiredFrames,
         );
+      } else if (desiredFrames > 1) {
+        final pickedList = await _picker.pickMultiImage(
+          maxWidth: 1280,
+          imageQuality: 90,
+          limit: desiredFrames,
+        );
+        files = pickedList.take(desiredFrames).map((x) => File(x.path)).toList();
       } else {
         final picked = await _picker.pickImage(
           source: source,
           maxWidth: 1280,
           imageQuality: 90,
         );
-        file = picked == null ? null : File(picked.path);
+        files = picked == null ? const [] : [File(picked.path)];
       }
 
-      if (file == null) {
+      if (files.isEmpty) {
         if (mounted) setState(() => _busy = false);
         return;
       }
 
-      final extracted = await widget.engine.extractFromFile(
-        imageFile: file,
-        species: _selectedSpecies,
-      );
+      final extracted = files.length > 1
+          ? await widget.engine.extractMultiFrameCentroid(
+              imageFiles: files,
+              species: _selectedSpecies,
+            )
+          : await widget.engine.extractFromFile(
+              imageFile: files.first,
+              species: _selectedSpecies,
+            );
 
       final db = DatabaseService.instance;
       await db.database;
@@ -74,12 +122,13 @@ class _IdentifyScreenState extends State<IdentifyScreen> {
         primaryEmbedding: extracted.primaryEmbedding,
         primaryModality: extracted.primaryModality,
         secondaryCattleFaceEmbedding: extracted.secondaryCattleFaceEmbedding,
+        isMultiFrame3: extracted.usedMultiFrame3,
         inferenceMs: extracted.inferenceMs,
       );
 
       if (mounted) {
         setState(() {
-          _lastImage = file;
+          _lastImage = files.first;
           _quality = extracted.quality;
           _decision = decision;
         });
@@ -97,6 +146,7 @@ class _IdentifyScreenState extends State<IdentifyScreen> {
     final speciesCount = db.cachedAnimals
         .where((a) => a.species == _selectedSpecies)
         .length;
+    final desiredFrames = _targetFrameCount;
 
     return ListView(
       padding: const EdgeInsets.all(16),
@@ -118,6 +168,30 @@ class _IdentifyScreenState extends State<IdentifyScreen> {
                   child: Text(
                     'Duman Testi / Mock Modu Aktif (.tflite ağırlıkları bekleniyor)',
                     style: TextStyle(fontSize: 12.5),
+                  ),
+                ),
+              ],
+            ),
+          )
+        else
+          Container(
+            padding: const EdgeInsets.all(10),
+            margin: const EdgeInsets.only(bottom: 12),
+            decoration: BoxDecoration(
+              color: Colors.green.shade50,
+              border: Border.all(color: Colors.green.shade400),
+              borderRadius: BorderRadius.circular(10),
+            ),
+            child: Row(
+              children: [
+                Icon(Icons.memory_outlined, color: Colors.green.shade700),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    widget.engine.allFiveModelsLoaded
+                        ? '5/5 TFLite INT8 Model Aktif (YOLOX-Nano + 4 Embedder)'
+                        : '${widget.engine.loadedModelCount}/5 TFLite Model Yüklü',
+                    style: const TextStyle(fontSize: 12.5),
                   ),
                 ),
               ],
@@ -148,10 +222,43 @@ class _IdentifyScreenState extends State<IdentifyScreen> {
           }),
         ),
         const SizedBox(height: 8),
-        Text(
-          'Galeride kayıtlı ${_selectedSpecies.labelTr.toLowerCase()} sayısı: $speciesCount',
-          style: Theme.of(context).textTheme.bodySmall,
+        Row(
+          children: [
+            Expanded(
+              child: Text(
+                'Galeride kayıtlı ${_selectedSpecies.labelTr.toLowerCase()} sayısı: $speciesCount',
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+            ),
+            Chip(
+              visualDensity: VisualDensity.compact,
+              label: Text(
+                desiredFrames == 3 ? '3 Kare (MF3)' : 'Tek Kare',
+                style: const TextStyle(fontSize: 11.5),
+              ),
+            ),
+          ],
         ),
+        if (_selectedSpecies == AnimalSpecies.cattle) ...[
+          const SizedBox(height: 4),
+          Wrap(
+            spacing: 8,
+            children: [
+              ChoiceChip(
+                label: const Text('Burun/Hibrit (1 Kare)'),
+                selected: !_cattleFaceMultiFrameOverride,
+                onSelected: (_) =>
+                    setState(() => _cattleFaceMultiFrameOverride = false),
+              ),
+              ChoiceChip(
+                label: const Text('Yüz Odaklı (3 Kare MF3)'),
+                selected: _cattleFaceMultiFrameOverride,
+                onSelected: (_) =>
+                    setState(() => _cattleFaceMultiFrameOverride = true),
+              ),
+            ],
+          ),
+        ],
         const SizedBox(height: 16),
         Row(
           children: [
@@ -163,7 +270,11 @@ class _IdentifyScreenState extends State<IdentifyScreen> {
                       ? null
                       : () => _captureAndIdentify(ImageSource.camera),
                   icon: const Icon(Icons.camera_alt),
-                  label: const Text('Kamera ile Tanı'),
+                  label: Text(
+                    desiredFrames == 3
+                        ? 'Kamera (3 Kare Tanı)'
+                        : 'Kamera ile Tanı',
+                  ),
                 ),
               ),
             ),
@@ -175,7 +286,7 @@ class _IdentifyScreenState extends State<IdentifyScreen> {
                     ? null
                     : () => _captureAndIdentify(ImageSource.gallery),
                 icon: const Icon(Icons.photo_library_outlined),
-                label: const Text('Galeri'),
+                label: Text(desiredFrames == 3 ? 'Galeri (1-3)' : 'Galeri'),
               ),
             ),
           ],
@@ -212,9 +323,13 @@ class _IdentifyScreenState extends State<IdentifyScreen> {
   }
 
   Widget _buildDecisionCard(BuildContext context, MatchDecision decision) {
+    final modeLabel = decision.usedMultiFrame3 ? 'MF3 (3 Kare)' : 'Tek Kare';
+    final modKey = decision.matchedModalityKey ?? '-';
+
     if (decision.isAccepted && decision.bestMatch != null) {
       final best = decision.bestMatch!;
       final pct = (best.score * 100).toStringAsFixed(1);
+      final thrPct = (decision.thresholdUsed * 100).toStringAsFixed(1);
       return Card(
         color: Colors.green.shade50,
         shape: RoundedRectangleBorder(
@@ -243,7 +358,11 @@ class _IdentifyScreenState extends State<IdentifyScreen> {
               ),
               Text(
                 'TÜRKVET Küpe: ${best.animal.earTagNo ?? "Belirtilmedi"} • '
-                'Benzerlik: %$pct • ${decision.inferenceMs} ms',
+                'Benzerlik: %$pct (Eşik %$thrPct) • ${decision.inferenceMs} ms',
+              ),
+              Text(
+                'Mod: $modKey • $modeLabel',
+                style: Theme.of(context).textTheme.bodySmall,
               ),
               const SizedBox(height: 12),
               FilledButton.tonalIcon(
@@ -288,12 +407,12 @@ class _IdentifyScreenState extends State<IdentifyScreen> {
             const SizedBox(height: 8),
             Text(
               'Benzerlik skoru ($bestScore), güvenlik eşiğinin '
-              '(%${(decision.thresholdUsed * 100).toStringAsFixed(0)}) altında kaldı. '
+              '(%${(decision.thresholdUsed * 100).toStringAsFixed(1)}) altında kaldı. '
               'Yanlış müdahaleyi önlemek için eşleştirme yapılmadı.',
             ),
             const SizedBox(height: 4),
             Text(
-              'Çıkarım süresi: ${decision.inferenceMs} ms',
+              'Mod: $modKey • $modeLabel • Çıkarım süresi: ${decision.inferenceMs} ms',
               style: Theme.of(context).textTheme.bodySmall,
             ),
           ],

@@ -1,12 +1,17 @@
 {
   "metadata_version": "1.0.0",
-  "generated_at": "2026-12-05T00:00:00Z",
+  "generated_at": "2026-12-23T14:49:16Z",
   "preprocessing_spec_version": "1.0.0",
   "detector": {
     "filename": "yolox_nano_5cls_int8.tflite",
     "license": "Apache-2.0",
-    "input_shape": [1, 416, 416, 3],
-    "input_dtype": "uint8",
+    "input_shape": [
+      1,
+      416,
+      416,
+      3
+    ],
+    "input_dtype": "float32",
     "classes": [
       "cattle_muzzle",
       "cattle_face",
@@ -14,54 +19,91 @@
       "goat_face",
       "ear_tag"
     ],
-    "conf_threshold": 0.50,
+    "conf_threshold": 0.5,
     "nms_iou_threshold": 0.45
   },
   "embedders": {
     "cattle_muzzle": {
       "filename": "mfn_cattle_muzzle_int8.tflite",
-      "input_shape": [1, 112, 112, 3],
+      "input_shape": [
+        1,
+        112,
+        112,
+        3
+      ],
       "input_dtype": "float32",
       "embedding_dim": 512,
       "l2_normalized": true,
-      "version": "v0.1.0-smoke"
+      "size_mb": 1.305,
+      "version": "v1.0.0"
     },
     "cattle_face": {
       "filename": "mfn_cattle_face_int8.tflite",
-      "input_shape": [1, 112, 112, 3],
+      "input_shape": [
+        1,
+        112,
+        112,
+        3
+      ],
       "input_dtype": "float32",
       "embedding_dim": 512,
       "l2_normalized": true,
-      "version": "v0.1.0-smoke"
+      "size_mb": 1.305,
+      "version": "v1.0.0"
     },
     "sheep_face": {
       "filename": "mfn_sheep_face_int8.tflite",
-      "input_shape": [1, 112, 112, 3],
+      "input_shape": [
+        1,
+        112,
+        112,
+        3
+      ],
       "input_dtype": "float32",
       "embedding_dim": 512,
       "l2_normalized": true,
-      "version": "v0.1.0-smoke"
+      "size_mb": 3.019,
+      "version": "v1.0.0"
     },
     "goat_face": {
       "filename": "mfn_goat_face_int8.tflite",
-      "input_shape": [1, 112, 112, 3],
+      "input_shape": [
+        1,
+        112,
+        112,
+        3
+      ],
       "input_dtype": "float32",
       "embedding_dim": 512,
       "l2_normalized": true,
-      "version": "v0.1.0-smoke"
+      "size_mb": 3.019,
+      "version": "v1.0.0"
     }
   },
   "matching": {
     "cattle_hybrid_weights": {
-      "muzzle": 0.70,
-      "face": 0.30
+      "muzzle": 0.55,
+      "face": 0.45
     },
     "thresholds": {
-      "cattle_muzzle": 0.65,
-      "cattle_face": 0.65,
-      "cattle_hybrid": 0.65,
-      "sheep_face": 0.65,
-      "goat_face": 0.65
+      "cattle_muzzle": 0.45,
+      "cattle_face": 0.395,
+      "sheep_face": 0.415,
+      "goat_face": 0.51,
+      "cattle_hybrid": 0.32
+    },
+    "thresholds_multiframe_3": {
+      "cattle_muzzle": 0.4975,
+      "cattle_face": 0.445,
+      "sheep_face": 0.435,
+      "goat_face": 0.5375
+    },
+    "recommended_frames": {
+      "cattle_muzzle": 1,
+      "cattle_face": 3,
+      "sheep_face": 3,
+      "goat_face": 3,
+      "cattle_hybrid": 1
     }
   }
 }

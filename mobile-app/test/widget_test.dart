@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
@@ -343,18 +344,20 @@ Anne Küpe No: TR 81 00001122
       expect(find.text('Cinsiyet'), findsOneWidget);
       expect(find.text('Doğum Tarihi'), findsOneWidget);
 
-      // Switch to sheep: Pasaport Tara (OCR) hidden, Merinos + gender/birthDate visible
+      // Switch to sheep: Pasaport Tara (OCR) hidden, Merinos + OCR + gender/birthDate visible
       await tester.tap(find.text('Koyun'));
       await tester.pumpAndSettle();
       expect(find.text('Pasaport Tara (OCR)'), findsNothing);
+      expect(find.text('OCR'), findsOneWidget);
       expect(find.text('Merinos'), findsOneWidget);
       expect(find.text('Cinsiyet'), findsOneWidget);
       expect(find.text('Doğum Tarihi'), findsOneWidget);
 
-      // Switch to goat: Pasaport Tara (OCR) hidden, Kıl Keçisi + gender/birthDate visible
+      // Switch to goat: Pasaport Tara (OCR) hidden, Kıl Keçisi + OCR + gender/birthDate visible
       await tester.tap(find.text('Keçi'));
       await tester.pumpAndSettle();
       expect(find.text('Pasaport Tara (OCR)'), findsNothing);
+      expect(find.text('OCR'), findsOneWidget);
       expect(find.text('Kıl Keçisi'), findsOneWidget);
       expect(find.text('Cinsiyet'), findsOneWidget);
       expect(find.text('Doğum Tarihi'), findsOneWidget);
@@ -496,6 +499,100 @@ Anne Küpe No: TR 81 00001122
       );
       expect(extracted.primaryEmbedding.length, 512);
       expect(extracted.primaryModality, BiometricModality.cattleMuzzle);
+    });
+  });
+
+  group('ModelMetadata & MF3 Integration Tests', () {
+    test('MatchingConfig loads calibrated thresholds and weights from assets', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final cfg = await MatchingConfig.loadFromAssets();
+
+      expect(cfg.useCentroid, isTrue);
+      expect(cfg.muzzleWeight, closeTo(0.55, 1e-6));
+      expect(cfg.faceWeight, closeTo(0.45, 1e-6));
+
+      expect(cfg.thresholdForKey('cattle_muzzle', fallbackSpecies: AnimalSpecies.cattle), closeTo(0.45, 1e-6));
+      expect(cfg.thresholdForKey('cattle_face', fallbackSpecies: AnimalSpecies.cattle), closeTo(0.395, 1e-6));
+      expect(cfg.thresholdForKey('sheep_face', fallbackSpecies: AnimalSpecies.sheep), closeTo(0.415, 1e-6));
+      expect(cfg.thresholdForKey('goat_face', fallbackSpecies: AnimalSpecies.goat), closeTo(0.51, 1e-6));
+      expect(cfg.thresholdForKey('cattle_hybrid', fallbackSpecies: AnimalSpecies.cattle), closeTo(0.32, 1e-6));
+
+      expect(cfg.thresholdForKey('cattle_muzzle', fallbackSpecies: AnimalSpecies.cattle, multiFrame3: true), closeTo(0.4975, 1e-6));
+      expect(cfg.thresholdForKey('cattle_face', fallbackSpecies: AnimalSpecies.cattle, multiFrame3: true), closeTo(0.445, 1e-6));
+      expect(cfg.thresholdForKey('sheep_face', fallbackSpecies: AnimalSpecies.sheep, multiFrame3: true), closeTo(0.435, 1e-6));
+      expect(cfg.thresholdForKey('goat_face', fallbackSpecies: AnimalSpecies.goat, multiFrame3: true), closeTo(0.5375, 1e-6));
+
+      expect(cfg.recommendedFramesFor(AnimalSpecies.cattle), 1);
+      expect(cfg.recommendedFramesFor(AnimalSpecies.cattle, cattleFaceOnly: true), 3);
+      expect(cfg.recommendedFramesFor(AnimalSpecies.sheep), 3);
+      expect(cfg.recommendedFramesFor(AnimalSpecies.goat), 3);
+    });
+
+    test('extractMultiFrameCentroid combines 3 frames and uses MF3 threshold', () async {
+      final tmpDir = Directory.systemTemp.createTempSync('asys_mf3_test');
+      try {
+        final files = <File>[];
+        for (var k = 0; k < 3; k++) {
+          final sample = img.Image(width: 120, height: 120, numChannels: 3);
+          for (var y = 0; y < 120; y++) {
+            for (var x = 0; x < 120; x++) {
+              sample.setPixelRgb(
+                x,
+                y,
+                (x * 3 + y + k * 5) % 256,
+                (y * 2 + x + k * 3) % 256,
+                ((x ^ y) + 60) % 256,
+              );
+            }
+          }
+          final f = File('${tmpDir.path}/frame_$k.png');
+          await f.writeAsBytes(img.encodePng(sample));
+          files.add(f);
+        }
+
+        final engine = MockInferenceEngine();
+        final mf3 = await engine.extractMultiFrameCentroid(
+          imageFiles: files,
+          species: AnimalSpecies.sheep,
+        );
+        expect(mf3.framesUsed, 3);
+        expect(mf3.usedMultiFrame3, isTrue);
+        expect(mf3.primaryEmbedding.length, 512);
+
+        final cfg = await MatchingConfig.loadFromAssets();
+        final matcher = BiometricMatcher(config: cfg);
+        final now = DateTime(2026, 12, 24);
+        final sheep = Animal(
+          id: 's-mf3',
+          species: AnimalSpecies.sheep,
+          earTagNo: 'TR-81-9999',
+          createdAt: now,
+          updatedAt: now,
+        );
+        final tpl = BiometricTemplate(
+          id: 't-mf3',
+          animalId: 's-mf3',
+          modality: BiometricModality.sheepFace,
+          angleLabel: AngleLabel.front,
+          embedding: mf3.primaryEmbedding,
+          modelVersion: 'test',
+          capturedAt: now,
+        );
+
+        final decision = matcher.match(
+          species: AnimalSpecies.sheep,
+          galleryAnimals: [sheep],
+          galleryTemplates: [tpl],
+          primaryEmbedding: mf3.primaryEmbedding,
+          primaryModality: mf3.primaryModality,
+          isMultiFrame3: mf3.usedMultiFrame3,
+        );
+        expect(decision.isAccepted, isTrue);
+        expect(decision.usedMultiFrame3, isTrue);
+        expect(decision.thresholdUsed, closeTo(0.435, 1e-6));
+      } finally {
+        tmpDir.deleteSync(recursive: true);
+      }
     });
   });
 }

@@ -6,16 +6,39 @@ import 'package:flutter/material.dart';
 import '../models/domain_models.dart';
 
 /// Karanlık ahır ve mera koşulları için el feneri (Torch) destekli,
-/// tek elle / eldivenle kullanılabilen canlı çekim ekranı.
+/// tek elle / eldivenle kullanılabilen canlı çekim ekranı (`frameCount == 3` iken ardışık 3 kare).
 class CameraCaptureScreen extends StatefulWidget {
   const CameraCaptureScreen({
     super.key,
     required this.species,
     this.angleLabel,
+    this.frameCount = 1,
   });
 
   final AnimalSpecies species;
   final AngleLabel? angleLabel;
+  final int frameCount;
+
+  /// Tek kare veya 3 ardışık kare (MF3 modu) çekip dosya listesi döndürür.
+  static Future<List<File>> captureFrames(
+    BuildContext context, {
+    required AnimalSpecies species,
+    int frameCount = 1,
+    AngleLabel? angleLabel,
+  }) async {
+    final result = await Navigator.of(context).push<Object?>(
+      MaterialPageRoute(
+        builder: (_) => CameraCaptureScreen(
+          species: species,
+          angleLabel: angleLabel,
+          frameCount: frameCount,
+        ),
+      ),
+    );
+    if (result is List<File>) return result;
+    if (result is File) return [result];
+    return const [];
+  }
 
   @override
   State<CameraCaptureScreen> createState() => _CameraCaptureScreenState();
@@ -26,6 +49,7 @@ class _CameraCaptureScreenState extends State<CameraCaptureScreen>
   CameraController? _controller;
   bool _initializing = true;
   bool _capturing = false;
+  int _capturedSoFar = 0;
   bool _torchOn = false;
   String? _error;
 
@@ -121,17 +145,38 @@ class _CameraCaptureScreenState extends State<CameraCaptureScreen>
   Future<void> _capture() async {
     final ctrl = _controller;
     if (ctrl == null || !ctrl.value.isInitialized || _capturing) return;
-    setState(() => _capturing = true);
+    final targetCount = widget.frameCount < 1 ? 1 : widget.frameCount;
+    setState(() {
+      _capturing = true;
+      _capturedSoFar = 0;
+    });
     try {
-      final xfile = await ctrl.takePicture();
+      final files = <File>[];
+      for (var i = 0; i < targetCount; i++) {
+        final xfile = await ctrl.takePicture();
+        files.add(File(xfile.path));
+        if (mounted) {
+          setState(() => _capturedSoFar = i + 1);
+        }
+        if (i + 1 < targetCount) {
+          await Future<void>.delayed(const Duration(milliseconds: 180));
+        }
+      }
       if (_torchOn) {
         await ctrl.setFlashMode(FlashMode.off);
       }
       if (!mounted) return;
-      Navigator.of(context).pop(File(xfile.path));
+      if (targetCount == 1) {
+        Navigator.of(context).pop(files.first);
+      } else {
+        Navigator.of(context).pop(files);
+      }
     } catch (e) {
       if (mounted) {
-        setState(() => _capturing = false);
+        setState(() {
+          _capturing = false;
+          _capturedSoFar = 0;
+        });
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text('Fotoğraf çekilemedi: $e')),
         );
@@ -238,7 +283,11 @@ class _CameraCaptureScreenState extends State<CameraCaptureScreen>
                         borderRadius: BorderRadius.circular(10),
                       ),
                       child: Text(
-                        _framingHint,
+                        _capturing && widget.frameCount > 1
+                            ? '3 Kare Modu (MF3) çekiliyor: $_capturedSoFar/${widget.frameCount}'
+                            : widget.frameCount > 1
+                            ? '$_framingHint\n(3 Kare MF3 Modu Aktif)'
+                            : _framingHint,
                         style: const TextStyle(
                           color: Colors.white,
                           fontSize: 13,

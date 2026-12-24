@@ -9,6 +9,7 @@ import 'package:image/image.dart' as img;
 import 'package:tflite_flutter/tflite_flutter.dart';
 
 import '../models/domain_models.dart';
+import 'biometric_matcher.dart';
 import 'image_preprocessing.dart';
 import 'yolox_decoder.dart';
 
@@ -29,6 +30,8 @@ class ExtractedBiometrics {
     required this.modelVersion,
     required this.quality,
     this.detectedBoxes = const [],
+    this.framesUsed = 1,
+    this.usedMultiFrame3 = false,
   });
 
   final Float32List primaryEmbedding;
@@ -38,6 +41,8 @@ class ExtractedBiometrics {
   final String modelVersion;
   final QualityCheckResult quality;
   final List<DetectionBox> detectedBoxes;
+  final int framesUsed;
+  final bool usedMultiFrame3;
 }
 
 /// Ortak sözleşmeden (`assets/specs/preprocessing_spec.json`) yüklenen parametreler.
@@ -109,6 +114,9 @@ class PreprocessingSpec {
 /// Hat A modelleri gelene kadar mock, geldiğinde gerçek TFLite ile çalışan soyutlama.
 abstract class BiometricInferenceEngine {
   bool get isMock;
+  int get loadedModelCount;
+  bool get allFiveModelsLoaded;
+  List<String> get loadedModelNames;
 
   Future<ExtractedBiometrics> extractFromFile({
     required File imageFile,
@@ -119,6 +127,58 @@ abstract class BiometricInferenceEngine {
     required RawCameraFrame frame,
     required AnimalSpecies species,
   });
+
+  /// `recommended_frames == 3` modlarında ardışık kaliteli kareleri
+  /// `BiometricMatcher.computeCentroid(...)` ile birleştirir (MF3 modu).
+  Future<ExtractedBiometrics> extractMultiFrameCentroid({
+    required List<File> imageFiles,
+    required AnimalSpecies species,
+  }) async {
+    if (imageFiles.isEmpty) {
+      throw ArgumentError('En az 1 görsel dosyası gereklidir.');
+    }
+    if (imageFiles.length == 1) {
+      return extractFromFile(imageFile: imageFiles.first, species: species);
+    }
+
+    final sw = Stopwatch()..start();
+    final extracted = <ExtractedBiometrics>[];
+    for (final file in imageFiles.take(3)) {
+      extracted.add(await extractFromFile(imageFile: file, species: species));
+    }
+    sw.stop();
+
+    final qualityPassed = extracted.where((e) => e.quality.passed).toList();
+    final pool = qualityPassed.isNotEmpty ? qualityPassed : extracted;
+    final primaryModality = pool.first.primaryModality;
+
+    final sameModality = pool
+        .where((e) => e.primaryModality == primaryModality)
+        .toList();
+    final primaryCentroid = BiometricMatcher.computeCentroid(
+      sameModality.map((e) => e.primaryEmbedding).toList(),
+    );
+
+    final secondaryVecs = pool
+        .map((e) => e.secondaryCattleFaceEmbedding)
+        .whereType<Float32List>()
+        .toList();
+    final secondaryCentroid = secondaryVecs.isNotEmpty
+        ? BiometricMatcher.computeCentroid(secondaryVecs)
+        : null;
+
+    return ExtractedBiometrics(
+      primaryEmbedding: primaryCentroid,
+      primaryModality: primaryModality,
+      secondaryCattleFaceEmbedding: secondaryCentroid,
+      inferenceMs: sw.elapsedMilliseconds,
+      modelVersion: pool.first.modelVersion,
+      quality: pool.first.quality,
+      detectedBoxes: pool.first.detectedBoxes,
+      framesUsed: pool.length,
+      usedMultiFrame3: pool.length >= 3,
+    );
+  }
 }
 
 /// Isolate içinde hazırlanmış tam kare çıktısı (`416x416` letterbox + RGB ham baytlar).
@@ -243,9 +303,18 @@ class CameraIsolatePreprocessor {
 }
 
 /// Faz 0–3 arası UI & SQLite testleri için `Isolate` + gerçek ön işleme kullanan mock motor.
-class MockInferenceEngine implements BiometricInferenceEngine {
+class MockInferenceEngine extends BiometricInferenceEngine {
   @override
   bool get isMock => true;
+
+  @override
+  int get loadedModelCount => 0;
+
+  @override
+  bool get allFiveModelsLoaded => false;
+
+  @override
+  List<String> get loadedModelNames => const [];
 
   ExtractedBiometrics _buildMockFromPrepared(
     PreparedCameraFrame prep,
@@ -313,8 +382,14 @@ class MockInferenceEngine implements BiometricInferenceEngine {
 
 /// Hat A `.tflite` ağırlıkları `assets/models/` içine eklendiğinde kullanılan
 /// 2 aşamalı (YOLOX-Nano -> ROI kırpma + küpe maskeleme + CLAHE -> MobileFaceNet) motor.
-class TfliteInferenceEngine implements BiometricInferenceEngine {
-  TfliteInferenceEngine._(this.detector, this._embedders, this.spec);
+typedef RealTfliteBiometricEngine = TfliteInferenceEngine;
+
+class TfliteInferenceEngine extends BiometricInferenceEngine {
+  TfliteInferenceEngine._(
+    this.detector,
+    this._embedders,
+    this.spec,
+  );
 
   final Interpreter? detector;
   final Map<BiometricModality, Interpreter> _embedders;
@@ -323,18 +398,38 @@ class TfliteInferenceEngine implements BiometricInferenceEngine {
   @override
   bool get isMock => false;
 
+  @override
+  int get loadedModelCount => (detector != null ? 1 : 0) + _embedders.length;
+
+  @override
+  bool get allFiveModelsLoaded => detector != null && _embedders.length == 4;
+
+  @override
+  List<String> get loadedModelNames => [
+        if (detector != null) 'yolox_nano_5cls_int8.tflite',
+        for (final m in _embedders.keys) 'mfn_${m.dbValue}_int8.tflite',
+      ];
+
+  static Future<Interpreter?> _loadAssetInterpreter(
+    String assetPath,
+  ) async {
+    try {
+      final options = InterpreterOptions()..threads = 4;
+      final interp = await Interpreter.fromAsset(assetPath, options: options);
+      options.delete();
+      return interp;
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// `assets/models/` altında en az 1 embedder yoksa null döner ve Mock'a düşülür.
   static Future<TfliteInferenceEngine?> tryLoadFromAssets() async {
     final spec = await PreprocessingSpec.loadFromAssets();
 
-    Interpreter? detector;
-    try {
-      detector = await Interpreter.fromAsset(
-        'assets/models/yolox_nano_5cls_int8.tflite',
-      );
-    } catch (_) {
-      detector = null;
-    }
+    final detector = await _loadAssetInterpreter(
+      'assets/models/yolox_nano_5cls_int8.tflite',
+    );
 
     final paths = <BiometricModality, String>{
       BiometricModality.cattleMuzzle: 'assets/models/mfn_cattle_muzzle_int8.tflite',
@@ -345,17 +440,20 @@ class TfliteInferenceEngine implements BiometricInferenceEngine {
 
     final loaded = <BiometricModality, Interpreter>{};
     for (final entry in paths.entries) {
-      try {
-        loaded[entry.key] = await Interpreter.fromAsset(entry.value);
-      } catch (_) {
-        // Henüz model eklenmemişse atla
+      final interp = await _loadAssetInterpreter(entry.value);
+      if (interp != null) {
+        loaded[entry.key] = interp;
       }
     }
     if (loaded.isEmpty) {
       detector?.close();
       return null;
     }
-    return TfliteInferenceEngine._(detector, loaded, spec);
+    return TfliteInferenceEngine._(
+      detector,
+      loaded,
+      spec,
+    );
   }
 
   @override
@@ -477,35 +575,31 @@ class TfliteInferenceEngine implements BiometricInferenceEngine {
   List<DetectionBox> _runDetector(PreparedCameraFrame prep) {
     final det = detector!;
     final inTensor = det.getInputTensor(0);
-    final isFloat = inTensor.type == TensorType.float32;
-    final Object inputObj;
-    if (isFloat) {
+    if (inTensor.type == TensorType.float32) {
       final f = Float32List(prep.detectorRgbBytes.length);
       for (var i = 0; i < f.length; i++) {
         f[i] = prep.detectorRgbBytes[i].toDouble();
       }
-      inputObj = f.reshape([1, spec.detectorSize, spec.detectorSize, 3]);
+      inTensor.data = f.buffer.asUint8List();
     } else {
-      inputObj = prep.detectorRgbBytes.reshape([
-        1,
-        spec.detectorSize,
-        spec.detectorSize,
-        3,
-      ]);
+      inTensor.data = prep.detectorRgbBytes;
     }
 
-    final output = List.generate(
-      1,
-      (_) => List.generate(
-        YoloxDecoder.totalAnchors,
-        (_) => List.filled(5 + YoloxDecoder.numClasses, 0.0),
-      ),
-    );
-    det.run(inputObj, output);
+    det.invoke();
 
-    final rawRows = output[0]
-        .map((r) => r.map((v) => (v as num).toDouble()).toList())
-        .toList();
+    final outBytes = det.getOutputTensor(0).data;
+    final outFloats = ByteData.sublistView(outBytes);
+    final stride = 5 + YoloxDecoder.numClasses;
+    final rawRows = List<List<double>>.generate(
+      YoloxDecoder.totalAnchors,
+      (anchorIdx) {
+        final baseOffset = anchorIdx * stride * 4;
+        return List<double>.generate(
+          stride,
+          (c) => outFloats.getFloat32(baseOffset + c * 4, Endian.host),
+        );
+      },
+    );
     return YoloxDecoder.decodeAndNms(
       rawOutput: rawRows,
       letterbox: LetterboxResult(
@@ -518,8 +612,16 @@ class TfliteInferenceEngine implements BiometricInferenceEngine {
       ),
       confThreshold: spec.confThreshold,
       nmsIouThreshold: spec.nmsIouThreshold,
+      applySigmoid: true,
     );
   }
+
+  /// Doğrudan `[112, 112, 3]` normalize edilmiş tensör üzerinde embedding çıkarımı çalıştırır
+  /// (Altın referans / cihaz hız testi için).
+  Float32List runEmbedderOnNormalizedTensor(
+    BiometricModality modality,
+    Float32List inputFlat,
+  ) => _runEmbedderTensor(modality, inputFlat);
 
   Future<Float32List> _runEmbedderOnRoi({
     required PreparedCameraFrame prep,
@@ -545,14 +647,17 @@ class TfliteInferenceEngine implements BiometricInferenceEngine {
     if (interpreter == null) {
       throw StateError('${modality.dbValue} için .tflite modeli yüklenmedi.');
     }
-    final input4d = inputFlat.reshape([1, 112, 112, 3]);
-    final output = List.filled(512, 0.0).reshape([1, 512]);
-    interpreter.run(input4d, output);
+    interpreter.getInputTensor(0).data = inputFlat.buffer.asUint8List(
+      inputFlat.offsetInBytes,
+      inputFlat.lengthInBytes,
+    );
+    interpreter.invoke();
 
-    final rawList = (output[0] as List).cast<num>();
+    final outBytes = interpreter.getOutputTensor(0).data;
+    final bd = ByteData.sublistView(outBytes);
     final vec = Float32List(512);
     for (var i = 0; i < 512; i++) {
-      vec[i] = rawList[i].toDouble();
+      vec[i] = bd.getFloat32(i * 4, Endian.host);
     }
     return l2Normalize(vec);
   }
